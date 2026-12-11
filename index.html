@@ -1,254 +1,1962 @@
-<!DOCTYPE html>
+import json
+import math
+import os
+import sqlite3
+import statistics
+import uuid
+from datetime import datetime, timezone
+from io import BytesIO
+from typing import Any, Dict, List, Optional
+
+from docx import Document
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel
+
+# ==============================================================================
+# 1. إعدادات قاعدة البيانات والملفات
+# ==============================================================================
+DB_PATH = os.getenv("VALMAP_DB_PATH", "valmap.db")
+UPLOAD_DIR = os.getenv("VALMAP_UPLOAD_DIR", "uploads")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+ALLOWED_TABLES = {
+    "properties",
+    "market",
+    "services",
+    "risks",
+    "changes",
+    "urban",
+    "needs",
+    "projects",
+    "service_requests",
+    "complaints",
+    "incident_alerts",
+    "tax_inventory",
+    "property_links",
+    "field_committees",
+    "tax_assessments",
+    "tax_accounts",
+    "tax_declarations",
+    "exemption_requests",
+    "payment_references",
+    "tax_notices",
+    "appeals",
+    "audit_flags",
+}
+
+app = FastAPI(title="VALMAP AI All-in-One", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def get_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    with get_db() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS records (
+                id TEXT PRIMARY KEY,
+                table_name TEXT NOT NULL,
+                city TEXT,
+                area TEXT,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_records_table ON records(table_name)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_records_loc ON records(table_name, city, area)")
+
+
+init_db()
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def norm_text(val: Any) -> str:
+    return " ".join(str(val or "").strip().lower().split())
+
+
+def match_loc(row: Dict[str, Any], city: str = "", area: str = "") -> bool:
+    if city and norm_text(row.get("city")) != norm_text(city):
+        return False
+    if area and norm_text(area) not in norm_text(row.get("area")):
+        return False
+    return True
+
+
+def fetch_table_rows(table_name: str, city: str = "", area: str = "") -> List[Dict[str, Any]]:
+    if table_name not in ALLOWED_TABLES:
+        raise HTTPException(status_code=404, detail="جدول غير معروف")
+    with get_db() as conn:
+        cur = conn.execute(
+            "SELECT id, payload, created_at, updated_at FROM records WHERE table_name = ? ORDER BY created_at DESC",
+            (table_name,),
+        )
+        out = []
+        for r in cur.fetchall():
+            data = json.loads(r["payload"])
+            data["id"] = r["id"]
+            data.setdefault("created_at", r["created_at"])
+            data.setdefault("updated_at", r["updated_at"])
+            if match_loc(data, city, area):
+                out.append(data)
+        return out
+
+
+def insert_table_row(table_name: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    if table_name not in ALLOWED_TABLES:
+        raise HTTPException(status_code=404, detail="جدول غير معروف")
+    rec_id = str(data.get("id") or f"SRV-{uuid.uuid4().hex[:10].upper()}")
+    ts = now_iso()
+    payload = dict(data)
+    payload["id"] = rec_id
+    payload.setdefault("created_at", ts)
+    payload["updated_at", ts]
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO records (id, table_name, city, area, payload, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rec_id,
+                table_name,
+                str(payload.get("city") or ""),
+                str(payload.get("area") or ""),
+                json.dumps(payload, ensure_ascii=False),
+                payload["created_at"],
+                payload["updated_at"],
+            ),
+        )
+    return payload
+
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371.0
+    d_lat = math.radians(lat2 - lat1)
+    d_lon = math.radians(lon2 - lon1)
+    a = (
+        math.sin(d_lat / 2) ** 2
+        + math.cos(math.radians(lat1))
+        * math.cos(math.radians(lat2))
+        * math.sin(d_lon / 2) ** 2
+    )
+    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+def valid_coords(lat: Any, lon: Any) -> bool:
+    try:
+        if lat is None or lon is None or str(lat).strip() == "" or str(lon).strip() == "":
+            return False
+        la, lo = float(lat), float(lon)
+        return math.isfinite(la) and math.isfinite(lo) and abs(la) <= 90 and abs(lo) <= 180
+    except (ValueError, TypeError):
+        return False
+
+
+# ==============================================================================
+# 2. نماذج البيانات (Pydantic)
+# ==============================================================================
+class RecordEnvelope(BaseModel):
+    data: Dict[str, Any]
+
+
+class ValuateRequest(BaseModel):
+    data: Dict[str, Any]
+    comparable_prices: List[float] = []
+    use_type_factor: bool = True
+    use_location: bool = True
+    use_infrastructure: bool = True
+    use_urban_growth: bool = True
+
+
+class ProblemSolverRequest(BaseModel):
+    city: str
+    area: str
+    property_name: Optional[str] = ""
+    property_type: Optional[str] = ""
+    issue_category: str
+    issue_description: str
+    severity: str = "متوسطة"
+
+
+class MarketModelRequest(BaseModel):
+    city: Optional[str] = ""
+    area: Optional[str] = ""
+
+
+class AIAdviceRequest(BaseModel):
+    question: str
+    city: Optional[str] = ""
+    area: Optional[str] = ""
+
+
+class AppealReviewRequest(BaseModel):
+    appeal_code: Optional[str] = ""
+    unified_property_id: Optional[str] = ""
+
+
+class ServiceAssistRequest(BaseModel):
+    service: str
+    unified_property_id: Optional[str] = ""
+    question: Optional[str] = ""
+
+
+# ==============================================================================
+# 3. واجهة المستخدم المدمجة (HTML + CSS + JS)
+# ==============================================================================
+HTML_CONTENT = r"""<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Studio Pro - Manhwa Edition</title>
-    
-    <script src="https://pl29305923.profitablecpmratenetwork.com/b5/5b/4c/b55b4c8944d6ef3d95fb7ba7636cad44.js"></script>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VALMAP AI | المنظومة العقارية والضريبية الذكية</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+:root{--navy:#102b46;--blue:#176b87;--teal:#16877a;--bg:#f3f6f8;--line:#dfe7ed}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);font-family:Tahoma,Arial;color:#203344}
+header{background:linear-gradient(120deg,var(--navy),var(--blue));color:white;padding:22px 28px}
+header h1{margin:0}header p{margin:7px 0 0;color:#dcebf1}
+.layout{display:grid;grid-template-columns:250px 1fr;min-height:90vh}
+aside{background:white;padding:14px;border-left:1px solid var(--line);position:sticky;top:0;height:100vh;overflow:auto}
+nav button{display:block;width:100%;text-align:right;border:0;background:white;padding:11px;border-radius:8px;margin:3px 0;cursor:pointer;font:inherit}
+nav button.active,nav button:hover{background:#e8f3f6;color:var(--blue);font-weight:bold}
+nav .group{font-size:12px;color:#718096;font-weight:bold;margin:14px 8px 4px}
+main{padding:22px;max-width:1500px;width:100%}.page{display:none}.page.active{display:block}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:13px}
+.card,.panel{background:white;border:1px solid var(--line);border-radius:12px;padding:17px;margin-bottom:15px}
+.metric{font-size:26px;color:var(--blue);font-weight:bold;margin-top:8px}
+.form{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:11px}
+label{font-size:13px;display:block;margin-bottom:5px;color:#536575}
+input,select,textarea{width:100%;padding:10px;border:1px solid #d5e0e7;border-radius:8px;font:inherit;background:white}
+textarea{min-height:75px}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:13px}
+button.primary{background:var(--blue);color:white;border:0;border-radius:8px;padding:10px 15px;cursor:pointer}
+button.secondary{background:white;border:1px solid #ccd8df;border-radius:8px;padding:9px 13px;cursor:pointer}
+.notice{background:#fff7e5;border:1px solid #f0dfb7;padding:11px;border-radius:8px;font-size:13px;line-height:1.8;margin:10px 0}
+table{width:100%;border-collapse:collapse;font-size:13px;display:block;overflow:auto}td,th{text-align:right;padding:9px;border-bottom:1px solid var(--line);white-space:nowrap}th{background:#f5f8fa}
+#map{height:470px;border-radius:10px}pre{white-space:pre-wrap;word-break:break-word;background:#f5f8fa;padding:12px;border-radius:8px}
+@media(max-width:800px){.layout{grid-template-columns:1fr}aside{height:auto;position:static}nav{display:grid;grid-template-columns:repeat(2,1fr)}nav .group{grid-column:1/-1}main{padding:12px}}
 
-    <meta property="og:image" content="https://sa3604091-cpu.github.io/youtube-/poster.jpg">
-    <meta property="og:image:type" content="image/jpeg">
-    <meta property="og:image:width" content="1200">
-    <meta property="og:image:height" content="630">
-    <meta property="og:title" content="Studio Pro - Manhwa World">
-    <meta property="og:description" content="استمتع بمشاهدة ممتعة وتجربة تفاعلية فريدة">
-    <meta property="og:type" content="website">
+.badge{display:inline-block;padding:4px 9px;border-radius:20px;background:#e8f3f6;color:#176b87;font-size:12px;margin:3px}
+.good{background:#e8f7ed;border:1px solid #b9e2c5;padding:10px;border-radius:8px;margin:8px 0}
+.warn{background:#fff4e5;border:1px solid #f1d19b;padding:10px;border-radius:8px;margin:8px 0}
+.danger{background:#fff0f0;border:1px solid #efb7b7;padding:10px;border-radius:8px;margin:8px 0}
+.small{font-size:12px;color:#607080;line-height:1.8}
+.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}
+#mapview{height:470px;border-radius:10px;margin-top:12px}
+.page h2{color:var(--navy)}.panel h3{color:var(--blue)}.panel table{margin-top:10px}.panel .small{display:block;margin-top:9px}
 
-    <meta name="twitter:card" content="summary_large_image">
-    <meta name="twitter:image" content="https://sa3604091-cpu.github.io/youtube-/poster.jpg">
+#authBar{background:#eaf1f5;border-bottom:1px solid #d4e0e8;padding:10px 16px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:13px}
+#authBar input{max-width:190px;padding:8px;border:1px solid #cbd6df;border-radius:7px}
+#authBar button{padding:8px 13px;border:0;border-radius:7px;background:#176b87;color:white;cursor:pointer}
+#authStatus{font-weight:bold;color:#176b87}
 
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-    <style>
-        :root {
-            --p: #e2d1f9; --pk: #ffdae9; --g: #ffd700; --b: #00d2ff;
-            --bg: #0b141a; --pnl: rgba(23, 33, 39, 0.98); --txt: white; --wp: 0.1;
-        }
-        .light-theme {
-            --bg: #f0f2f5; --pnl: rgba(255, 255, 255, 0.95); --txt: #111b21; --p: #6a5acd; --wp: 0.4;
-        }
-        body {
-            margin: 0; background: var(--bg); color: var(--txt);
-            font-family: 'Segoe UI', sans-serif; height: 100vh;
-            overflow: hidden; transition: 0.5s; user-select: none;
-        }
-        #videoContainer {
-            position: fixed; inset: 0; z-index: 1; background: #000;
-            display: flex; justify-content: center; align-items: center;
-        }
-        #shortsFrame, #localVideo { width: 100%; height: 100%; border: none; display: none; object-fit: cover; }
-        #wp-bg { position: fixed; inset: 0; z-index: 2; pointer-events: none; opacity: var(--wp); background-image: url('https://web.whatsapp.com/img/bg-chat-tile-dark_a4be512e719549d10e05527f6a012d27.png'); }
-        #sT { position: fixed; top: 0; left: 0; width: 60px; height: 60px; z-index: 9999; cursor: pointer; }
-        #subC { position: fixed; top: 15px; right: 15px; background: var(--pnl); border: 1px solid var(--pk); padding: 5px 15px; border-radius: 20px; display: flex; align-items: center; gap: 8px; z-index: 1000; }
-        .node { position: fixed; width: 50px; height: 50px; background: var(--pnl); border: 2px solid var(--p); border-radius: 50%; display: flex; align-items: center; justify-content: center; cursor: pointer; z-index: 1000; color: var(--p); transition: 0.3s; }
-        .node:active { transform: scale(0.8); }
-        .glass { position: fixed; background: var(--pnl); border: 1px solid var(--p); border-radius: 20px; padding: 15px; display: none; z-index: 9000; flex-direction: column; gap: 10px; box-shadow: 0 8px 32px rgba(0,0,0,0.3); right: 80px; width: 220px; }
-        #pEmoji { position: fixed; top: 310px; right: 80px; width: 60px; background: var(--pnl); border: 1px solid var(--p); border-radius: 30px; padding: 15px 0; display: none; flex-direction: column; align-items: center; gap: 15px; z-index: 9001; max-height: 300px; overflow-y: auto; scrollbar-width: none; }
-        .emoji-btn { font-size: 28px; cursor: pointer; transition: 0.2s; }
-        .emoji-btn:hover { transform: scale(1.3); }
-        #eZone { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); font-weight: bold; z-index: 8000; pointer-events: none; opacity: 0; text-align: center; text-shadow: 0 0 20px rgba(0,0,0,0.5); width: 90%; }
-        .pop { animation: cP 1.5s ease-out forwards; }
-        @keyframes cP { 0% { transform: translate(-50%, -50%) scale(0); opacity: 0; } 20% { transform: translate(-50%, -50%) scale(1.1); opacity: 1; } 100% { transform: translate(-50%, -50%) scale(1.4); opacity: 0; } }
-        input, button { padding: 10px; border-radius: 10px; border: 1px solid #444; background: rgba(255,255,255,0.05); color: var(--txt); outline: none; }
-        button { cursor: pointer; font-weight: bold; background: #00a884; color: white; border: none; }
-        
-        /* تنسيق إضافي لضمان عدم تداخل إعلانات Native مع المحتوى */
-        #native-ad-container { position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%); z-index: 1000; width: 90%; max-width: 400px; }
-    </style>
-</head>
-<body class="dark-theme">
+#toastContainer{position:fixed;bottom:18px;left:18px;z-index:9999;display:flex;flex-direction:column;gap:8px;max-width:380px}
+.toast{background:var(--navy);color:#fff;padding:11px 14px;border-radius:10px;font-size:13px;box-shadow:0 6px 18px rgba(16,43,70,.22);border-right:4px solid var(--teal)}
+.toast.warn-toast{background:#6b4400;border-right-color:#f59e0b}
+.toast.err-toast{background:#6b1515;border-right-color:#ef4444}
+</style></head><body>
+<div id="toastContainer" aria-live="polite"></div>
+<div id="authBar"><span id="authStatus">جارٍ الاتصال بالخادم...</span><span id="authControls" style="display:none"><input id="authUsername" autocomplete="username" placeholder="اسم المستخدم"><input id="authPassword" type="password" autocomplete="current-password" placeholder="كلمة المرور"><button onclick="loginVALMAP()">دخول</button></span><button id="logoutButton" style="display:none" onclick="logoutVALMAP()">تسجيل الخروج</button></div>
+<header><h1>VALMAP AI</h1><p>منظومة الذكاء العقاري والجغرافي وإدارة دورة العمل الضريبي العقاري – ملف مدمج متكامل</p></header>
+<div class="layout"><aside><nav id="nav">
+<div class="group">الرئيسية</div><button class="active" data-page="dashboard">لوحة القيادة</button>
+<div class="group">الحصر والملف العقاري</div><button data-page="properties">العقارات والبيانات الأساسية</button><button data-page="survey">VALMAP SURVEY | الحصر الضريبي</button><button data-page="field">VALMAP FIELD | اللجان والمعاينات</button>
+<div class="group">التقييم والضريبة</div><button data-page="market">السوق العقاري والمقارنات</button><button data-page="tax">VALMAP TAX | التقدير الإيجاري</button><button data-page="accounts">الملف والربط الضريبي</button>
+<div class="group">الاعتراضات والرقابة</div><button data-page="appeals">VALMAP APPEALS | الطعون والتظلمات</button><button data-page="audit">VALMAP AUDIT | التدقيق والامتثال</button>
+<div class="group">الجغرافيا والعمران</div><button data-page="map">الخريطة وملف المنطقة GIS</button><button data-page="urban">التغيرات والتطور العمراني</button><button data-page="services">البنية التحتية والخدمات</button><button data-page="risks">المخاطر البيئية والمناخية</button>
+<div class="group">التحليل والمساندة</div><button data-page="development">احتياجات التنمية والمشروعات</button><button data-page="analysis">تحليل الأولويات التنموية</button><button data-page="problem">حل المشكلات العقارية الذكي</button><button data-page="intelligence">مختبر الذكاء والتحليل المكاني</button><button data-page="assistant">مساعد VALMAP</button><button data-page="reports">التقارير والتصدير</button>
+<div class="group">خدمة المتعاملين</div><button data-page="gov">بوابة المواطن والموظف</button>
+</nav></aside><main>
 
-    <script src="https://pl29305925.profitablecpmratenetwork.com/31/a2/0a/31a20a2b949b3ea5faefe6f9ac4d134a.js"></script>
+<!-- 1. لوحة القيادة -->
+<section id="dashboard" class="page active">
+  <h2>لوحة القيادة</h2>
+  <div id="dashboardConnectionStatus"></div>
+  <div class="grid" id="metrics"></div>
+  <div class="panel"><h3>مؤشرات الإدارة والخدمة</h3><div id="dashboardExtra" class="grid"></div></div>
+  <div class="panel"><h3>آخر العقارات</h3><div id="latest"></div></div>
+  <div class="notice">يعمل هذا الملف المدمج بخادم FastAPI وقاعدة بيانات SQLite تلقائية. البيانات لا تصبح رسمية أو موثقة إلا بعد إدخال مصدرها والتحقق منه.</div>
+</section>
 
-    <div id="sT"></div>
+<!-- 2. العقارات والبيانات الأساسية -->
+<section id="properties" class="page">
+  <h2>العقارات والتقييم العقاري الذكي</h2>
+  <div class="panel"><h3>بيانات العقار الأساسية والموقع</h3><div class="form">
+    <div><label>المعرّف الموحد التلقائي</label><input id="p_uid" readonly placeholder="يُنشأ تلقائيًا عند الحفظ"></div>
+    <div><label>اسم/رقم العقار</label><input id="p_name"></div>
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="p_city"></select></div>
+    <div><label>المنطقة</label><input id="p_area"></div>
+    <div><label>نوع العقار</label><select id="p_type"><option>شقة</option><option>فيلا</option><option>أرض</option><option>تجاري</option><option>إداري</option><option>صناعي</option></select></div>
+    <div><label>المساحة م²</label><input id="p_size" type="number" min="0"></div>
+    <div><label>الغرف</label><input id="p_rooms" type="number"></div>
+    <div><label>الحمامات</label><input id="p_baths" type="number"></div>
+    <div><label>عمر العقار بالسنوات</label><input id="p_age" type="number"></div>
+    <div><label>التشطيب</label><select id="p_finish"><option>ممتاز</option><option>جيد جدا</option><option>جيد</option><option selected>متوسط</option><option>بدون تشطيب</option></select></div>
+    <div><label>الحالة الإنشائية</label><select id="p_condition"><option>ممتاز</option><option>جيد جدا</option><option selected>جيد</option><option>يحتاج صيانة</option><option>سيئ</option></select></div>
+    <div><label>الطابق</label><input id="p_floor"></div>
+    <div><label>مصعد</label><select id="p_lift"><option>متوفر</option><option>غير متوفر</option></select></div>
+    <div><label>المسافة من البحر كم</label><input id="p_sea" type="number" step=".01"></div>
+    <div><label>المسافة من طريق رئيسي كم</label><input id="p_road" type="number" step=".01"></div>
+    <div><label>المسافة من مدرسة كم</label><input id="p_school" type="number" step=".1"></div>
+    <div><label>المسافة من مستشفى كم</label><input id="p_hospital" type="number" step=".1"></div>
+    <div><label>سعر المتر المرجعي جنيه</label><input id="p_meter" type="number"></div>
+    <div><label>نوع مصدر بيانات العقار</label><select id="p_source_type"><option>مستند أو عقد قدمه المواطن</option><option>معاينة ميدانية</option><option>مستندات أو سجلات جهة حكومية مختصة</option><option>بيانات مساحية موثقة</option><option>بيانات سوقية من جهة موثقة</option></select></div>
+    <div><label>اسم المستند / وصف المصدر</label><input id="p_source" placeholder="مثال: عقد بيع / محضر معاينة / بيان مساحي"></div>
+    <div><label>تاريخ المستند أو البيانات</label><input id="p_source_date" type="date"></div>
+    <div><label>الجهة التي أصدرت المستند</label><input id="p_source_issuer" placeholder="اسم الجهة أو مقدم المستند"></div>
+    <div><label>حالة التحقق</label><select id="p_source_status"><option>لم يتم التحقق</option><option>تمت مراجعة الشكل والبيانات</option><option>تم التحقق من الجهة المختصة</option><option>مرفوض / غير صالح</option></select></div>
+    <div><label>معامل الموقع</label><input id="p_location_factor" type="number" step=".01" value="1"></div>
+    <div><label>معامل البنية التحتية</label><input id="p_infra_factor" type="number" step=".01" value="1"></div>
+    <div><label>معامل النمو العمراني</label><input id="p_growth_factor" type="number" step=".01" value="1"></div>
+    <div><label>خط العرض</label><input id="p_lat" type="number" step="any"></div>
+    <div><label>خط الطول</label><input id="p_lng" type="number" step="any"></div>
+    <div><label>المياه</label><select id="p_water"><option>متوفرة</option><option>غير متوفرة</option></select></div>
+    <div><label>الكهرباء</label><select id="p_power"><option>متوفرة</option><option>غير متوفر</option></select></div>
+    <div><label>الصرف</label><select id="p_sewer"><option>متوفر</option><option>غير متوفر</option></select></div>
+    <div><label>أسعار متر لعقارات مقارنة (افصل بينها بفاصلة)</label><input id="p_comps" placeholder="9500,9800,10200"></div>
+  </div>
+  <div class="actions">
+    <button class="secondary" onclick="calculatePropertyDistances()">احسب المسافات من الخريطة والسجلات</button>
+    <button class="secondary" onclick="openGoogleMapForProperty()">اعرض موقع العقار على Google Maps</button>
+    <button class="secondary" onclick="transferPropertyToSurvey()">نقل البيانات إلى الحصر الضريبي</button>
+    <button class="primary" onclick="saveProperty()">احسب واحفظ التقييم والعقار</button>
+    <button class="secondary" onclick="openProblemFrom('properties','p_city','p_area','مشكلة بالعقار')">الإبلاغ عن مشكلة في هذا العقار وتحليلها</button>
+  </div>
+  <div id="distanceResult"></div>
+  <div class="notice">يحسب النظام المسافة الجغرافية المباشرة (Haversine) إلى أقرب مرفق مسجل وله إحداثيات، وليست مسافة الطريق الفعلية. لا يُستخدم أثر المسافة في السعر بمعامل مالي ثابت إلا بعد معايرته ببيانات بيع فعلية موثقة.</div>
+  <div id="valuationResult"></div></div>
+  <div class="panel"><h3>سجل العقارات</h3><div id="propertiesTable"></div></div>
+</section>
 
-    <div id="videoContainer">
-        <iframe id="shortsFrame" allow="autoplay; encrypted-media" allowfullscreen></iframe>
-        <video id="localVideo" controls autoplay loop playsinline muted poster="poster.jpg"></video>
-    </div>
+<!-- 3. VALMAP SURVEY | الحصر الضريبي -->
+<section id="survey" class="page">
+  <h2>VALMAP SURVEY | الحصر العقاري الضريبي</h2>
+  <div class="notice">تجميع منظم لبيانات العقار والوحدات والاستخدام والإشغال والمستندات. لا يثبت التسجيل الملكية ولا ينشئ ربطًا ضريبيًا بذاته؛ تعتمد البيانات بعد المراجعة وفق الإجراءات الرسمية.</div>
+  <div class="panel"><h3>تسجيل وحدة أو تحديث حصر</h3><div class="form">
+    <div><label>معرّف VALMAP العقاري الموحد</label><input id="sv_uid" readonly placeholder="يُنشأ تلقائيًا عند حفظ العقار"></div>
+    <div><label>رقم/مرجع العقار الرئيسي</label><input id="sv_building_ref"></div>
+    <div><label>رقم الوحدة</label><input id="sv_unit_ref"></div>
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="sv_city"></select></div>
+    <div><label>الحي / المنطقة</label><input id="sv_area"></div>
+    <div><label>العنوان التفصيلي</label><input id="sv_address"></div>
+    <div><label>نوع العقار</label><select id="sv_type"><option>سكني</option><option>تجاري</option><option>إداري</option><option>صناعي</option><option>مهني</option><option>أخرى</option></select></div>
+    <div><label>صفة الوحدة</label><select id="sv_unit_kind"><option>وحدة مستقلة</option><option>عقار كامل</option><option>جزء من عقار</option></select></div>
+    <div><label>المساحة بالمتر المربع</label><input id="sv_area_sqm" type="number" min="0"></div>
+    <div><label>عدد الأدوار</label><input id="sv_floors" type="number" min="0"></div>
+    <div><label>سنة الإنشاء التقريبية</label><input id="sv_year" type="number" min="1800" max="2100"></div>
+    <div><label>الاستخدام الفعلي</label><select id="sv_use"><option>سكن</option><option>نشاط تجاري</option><option>نشاط إداري</option><option>نشاط صناعي</option><option>نشاط مهني</option><option>مغلق</option><option>غير معلوم</option></select></div>
+    <div><label>حالة الإشغال</label><select id="sv_occupancy"><option>مشغول</option><option>خالي</option><option>مؤجر</option><option>غير معلوم</option></select></div>
+    <div><label>اسم صاحب الشأن وفق المستند</label><input id="sv_party"></div>
+    <div><label>صفة صاحب الشأن</label><select id="sv_party_role"><option>مالك</option><option>منتفع</option><option>مكلف/حائز</option><option>وكيل</option><option>غير محدد</option></select></div>
+    <div><label>مرجع مستند الصفة</label><input id="sv_doc_ref"></div>
+    <div><label>مصدر الحصر</label><select id="sv_source"><option>معاينة ميدانية</option><option>إقرار مقدم من المواطن</option><option>مستند رسمي</option><option>قاعدة بيانات جهة مختصة</option><option>مصدر آخر</option></select></div>
+    <div><label>تاريخ الحصر</label><input id="sv_date" type="date"></div>
+    <div><label>حالة المراجعة</label><select id="sv_status"><option>مسودة</option><option>بانتظار المراجعة</option><option>تمت المراجعة</option><option>يحتاج استكمال</option><option>مستبعد مع بيان السبب</option></select></div>
+    <div><label>خط العرض</label><input id="sv_lat" type="number" step="any"></div>
+    <div><label>خط الطول</label><input id="sv_lon" type="number" step="any"></div>
+  </div><label>ملاحظات الحصر</label><textarea id="sv_notes"></textarea><button class="primary" onclick="saveSurveyRecord()">حفظ سجل الحصر</button><div id="surveyResult"></div></div>
+  <div class="panel"><h3>الملف العقاري الموحد وربط الوحدات</h3><p>ينشئ النظام معرّفًا موحدًا لكل عقار، ويربط به المبنى والوحدات التابعة له وبيانات الموقع والحصر والملف الضريبي والتقديرات والإقرارات والطعون والمستندات وسجل التعديلات.</p><div class="form">
+    <div><label>معرّف العقار الموحد</label><input id="link_uid" placeholder="VALMAP-..."></div>
+    <div><label>رقم العقار الرئيسي</label><input id="link_building"></div>
+    <div><label>رقم الوحدة</label><input id="link_unit"></div>
+    <div><label>رقم الملف الضريبي المرتبط</label><input id="link_taxfile"></div>
+    <div><label>مرجع مساحي / إحداثي رسمي</label><input id="link_survey_ref"></div>
+    <div><label>حالة المطابقة</label><select id="link_status"><option>بانتظار المطابقة</option><option>متطابق مبدئيًا</option><option>تم التحقق من الجهة المختصة</option><option>تعارض يحتاج مراجعة</option></select></div>
+  </div><button class="primary" onclick="savePropertyLink()">حفظ ربط الملف الموحد</button><div id="propertyLinkResult"></div></div>
+  <div class="panel"><h3>سجل الحصر</h3><button class="secondary" onclick="loadModuleTable('tax_inventory','surveyTable',[['id','المعرف'],['unified_property_id','المعرّف الموحد'],['building_ref','العقار'],['unit_ref','الوحدة'],['city','المدينة'],['area','المنطقة'],['property_use','الاستخدام'],['review_status','الحالة']])">تحديث السجلات</button><div id="surveyTable"></div></div>
+</section>
 
-    <div id="wp-bg"></div>
+<!-- 4. VALMAP FIELD | اللجان والمعاينات -->
+<section id="field" class="page">
+  <h2>VALMAP FIELD | اللجان والمعاينات الميدانية</h2>
+  <div class="notice">تنظيم خطط العمل ومحاضر المعاينة وتوزيع المهام. اعتماد المحاضر وتوقيعات الأعضاء وحفظ الصور والمرفقات الآمن يتطلب صلاحيات وتكاملًا رسميًا.</div>
+  <div class="panel"><h3>تسجيل لجنة أو مهمة معاينة</h3><div class="form">
+    <div><label>رقم اللجنة / المهمة</label><input id="fd_code"></div>
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="fd_city"></select></div>
+    <div><label>المنطقة</label><input id="fd_area"></div>
+    <div><label>نطاق العمل / الشارع</label><input id="fd_scope"></div>
+    <div><label>رئيس اللجنة</label><input id="fd_head"></div>
+    <div><label>أعضاء اللجنة</label><input id="fd_members" placeholder="الأسماء مفصولة بفاصلة"></div>
+    <div><label>تاريخ التكليف</label><input id="fd_assign_date" type="date"></div>
+    <div><label>موعد المعاينة</label><input id="fd_visit_date" type="date"></div>
+    <div><label>العقار / الوحدة المرجعية</label><input id="fd_property_ref"></div>
+    <div><label>حالة المهمة</label><select id="fd_status"><option>مجدولة</option><option>قيد التنفيذ</option><option>تمت المعاينة</option><option>تحتاج إعادة معاينة</option><option>مغلقة</option></select></div>
+  </div><label>نتيجة المعاينة / الملاحظات</label><textarea id="fd_notes"></textarea><button class="primary" onclick="saveFieldVisit()">حفظ المهمة</button><div id="fieldResult"></div></div>
+  <div class="panel"><h3>سجل اللجان والمعاينات</h3><button class="secondary" onclick="loadModuleTable('field_committees','fieldTable',[['id','المعرف'],['committee_code','رقم اللجنة'],['city','المدينة'],['area','المنطقة'],['scope','النطاق'],['visit_date','تاريخ المعاينة'],['status','الحالة']])">تحديث السجلات</button><div id="fieldTable"></div></div>
+</section>
 
-    <div id="native-ad-container">
-        <script async="async" data-cfasync="false" src="https://pl29305926.profitablecpmratenetwork.com/5b06bf09127eeacde4032622c279f0a2/invoke.js"></script>
-        <div id="container-5b06bf09127eeacde4032622c279f0a2"></div>
-    </div>
+<!-- 5. السوق العقاري والمقارنات -->
+<section id="market" class="page">
+  <h2>السوق العقاري والمقارنات</h2>
+  <div class="panel"><div class="form">
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="m_city"></select></div>
+    <div><label>المنطقة</label><input id="m_area"></div>
+    <div><label>نوع العقار</label><select id="m_type"><option>شقة</option><option>فيلا</option><option>أرض</option><option>تجاري</option><option>إداري</option><option>صناعي</option></select></div>
+    <div><label>المساحة م²</label><input id="m_size" type="number"></div>
+    <div><label>السعر الإجمالي جنيه</label><input id="m_price" type="number"></div>
+    <div><label>طبيعة السعر</label><select id="m_kind"><option>بيع فعلي موثق</option><option>إعلان</option><option>تقديري</option></select></div>
+    <div><label>تاريخ السعر</label><input id="m_date" type="date"></div>
+    <div><label>المصدر</label><input id="m_source"></div>
+    <div><label>حد التنبيه عند اختلاف السعر %</label><input id="m_alert_threshold" type="number" value="20" min="1" max="100"></div>
+  </div><div class="actions"><button class="primary" onclick="saveMarket()">حفظ سعر السوق وتحليله</button><button class="secondary" onclick="openProblemFrom('market','m_city','m_area','تقييم أو قيمة عقارية')">تحليل مشكلة في السعر أو القيمة العقارية</button></div><div id="marketAlerts"></div></div>
+  <div class="panel" id="marketTable"></div>
+</section>
 
-    <div id="subC">
-        <i class="fa-solid fa-heart" style="color: #ff4f4f;"></i>
-        <span style="color:var(--pk)">1,405</span>
-    </div>
+<!-- 6. VALMAP TAX | التقدير الإيجاري -->
+<section id="tax" class="page">
+  <h2>VALMAP TAX | التقدير الإيجاري الضريبي</h2>
+  <div class="danger"><b>فصل قانوني ومالي ضروري:</b> هذه الوحدة مخصصة لتنظيم بيانات التقدير الإيجاري ومراجعته. لا تخلط القيمة السوقية للبيع بالقيمة الإيجارية السنوية المقدرة لأغراض الضريبة. لا تُحسب قيمة نهائية أو ضريبة مستحقة إلا وفق القواعد والقرارات السارية التي تعتمدها المصلحة، وبعد مراجعة المختص.</div>
+  <div class="panel"><h3>إعداد ملف تقدير إيجاري</h3><div class="form">
+    <div><label>مرجع العقار / الوحدة</label><input id="tx_property_ref"></div>
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="tx_city"></select></div>
+    <div><label>المنطقة</label><input id="tx_area"></div>
+    <div><label>نوع الاستخدام</label><select id="tx_use"><option>سكني</option><option>غير سكني</option></select></div>
+    <div><label>المساحة المعتمدة م²</label><input id="tx_area_sqm" type="number" min="0"></div>
+    <div><label>القيمة الإيجارية السنوية الإجمالية المقدرة (جنيه)</label><input id="tx_gross_rent" type="number" min="0"></div>
+    <div><label>أساس/منهج التقدير</label><select id="tx_basis"><option>وفق القواعد والقرارات الرسمية السارية</option><option>بيانات مقارنة موثقة بعد اعتمادها</option><option>مراجعة لجنة مختصة</option><option>غير محدد - لا يعتمد</option></select></div>
+    <div><label>مرجع القاعدة أو القرار</label><input id="tx_rule_ref" placeholder="رقم القرار / الفترة / المرجع الرسمي"></div>
+    <div><label>الفترة / سنة التقدير</label><input id="tx_period"></div>
+    <div><label>مصدر البيانات</label><input id="tx_source"></div>
+    <div><label>الموظف / اللجنة المعدة</label><input id="tx_prepared_by"></div>
+    <div><label>حالة التقدير</label><select id="tx_status"><option>مسودة</option><option>بانتظار المراجعة</option><option>مراجع</option><option>معتمد من صاحب الاختصاص</option><option>مرفوض / يعاد الاستيفاء</option></select></div>
+  </div><label>مبررات التقدير والعوامل التي تمت مراجعتها</label><textarea id="tx_reason"></textarea><button class="primary" onclick="saveTaxAssessment()">حفظ ملف التقدير</button><div id="taxResult"></div><p class="small">لا توجد معادلة ضريبية افتراضية في هذه الواجهة. يمكن إضافة محرك حساب رسمي بعد إدخال النصوص والقواعد المعتمدة والتحقق من تاريخ سريانها.</p></div>
+  <div class="panel"><h3>VALMAP TAX ENGINE | محرك القواعد والحسابات الضريبية</h3><div class="notice">يفصل هذا المحرك بين القيمة السوقية للبيع والقيمة الإيجارية السنوية لأغراض الضريبة. تُدخل القواعد والنسب والحدود من مرجع رسمي معتمد وتاريخ سريانها؛ لا توجد قيم قانونية افتراضية داخل النموذج، ولا يصدر هذا النموذج ربطًا نهائيًا.</div><div class="form">
+    <div><label>معرّف العقار الموحد</label><input id="te_uid" placeholder="VALMAP-..."></div>
+    <div><label>القيمة السوقية المرجعية (للتحليل فقط)</label><input id="te_market_value" type="number" min="0"></div>
+    <div><label>القيمة الإيجارية السنوية الإجمالية المقدرة</label><input id="te_gross_rent" type="number" min="0"></div>
+    <div><label>نوع الوحدة / الاستخدام</label><select id="te_unit_type"><option>سكني</option><option>غير سكني</option><option>تجاري</option><option>إداري</option><option>صناعي</option><option>مهني</option></select></div>
+    <div><label>نسبة / قيمة مصاريف الصيانة وفق القاعدة المعتمدة</label><input id="te_maintenance" type="number" min="0" step="0.01" placeholder="أدخل القيمة المعتمدة دون افتراض نسبة"></div>
+    <div><label>طريقة إدخال مصاريف الصيانة</label><select id="te_maintenance_mode"><option value="percent">نسبة مئوية</option><option value="amount">مبلغ سنوي</option></select></div>
+    <div><label>حد الإعفاء القانوني المعتمد</label><input id="te_exemption_limit" type="number" min="0"></div>
+    <div><label>معدل / نسبة الضريبة وفق النص الساري</label><input id="te_tax_rate" type="number" min="0" step="0.01"></div>
+    <div><label>الحوافز والتسهيلات المطبقة</label><input id="te_incentives" placeholder="اسم الحافز / مرجع القرار"></div>
+    <div><label>رقم القانون / القرار / المنشور</label><input id="te_rule_reference"></div>
+    <div><label>تاريخ بدء سريان القاعدة</label><input id="te_effective_from" type="date"></div>
+    <div><label>تاريخ انتهاء السريان (إن وجد)</label><input id="te_effective_to" type="date"></div>
+    <div><label>حالة اعتماد القاعدة</label><select id="te_rule_status"><option>مسودة غير معتمدة</option><option>تمت مراجعة المرجع</option><option>معتمدة من المختص</option></select></div>
+  </div><label>ملاحظات المراجع وأساس التطبيق</label><textarea id="te_notes"></textarea><div class="actions"><button class="primary" onclick="previewTaxEngine()">إرسال للمحرك الرسمي / طلب معاينة الحساب</button></div><div id="taxEngineResult"></div><p class="small">المحرك النهائي يجب أن يتحقق من نوع الوحدة والفترة والقاعدة السارية ومصاريف الصيانة وحد الإعفاء والحوافز، ويحتفظ بتفصيل خطوات الحساب ومصدر كل قيمة.</p></div>
+  <div class="panel"><h3>سجل التقديرات</h3><button class="secondary" onclick="loadModuleTable('tax_assessments','taxTable',[['id','المعرف'],['property_ref','مرجع العقار'],['city','المدينة'],['property_use','الاستخدام'],['annual_gross_rent','القيمة الإيجارية السنوية'],['period','الفترة'],['status','الحالة']])">تحديث السجلات</button><div id="taxTable"></div></div>
+</section>
 
-    <div style="display:flex; flex-direction:column; gap:10px;">
-        <div class="node" style="top:70px; right:20px" onclick="UI.toggle('pSettings')"><i class="fas fa-video"></i></div>
-        <div class="node" style="top:130px; right:20px" onclick="UI.toggle('pFilter')"><i class="fas fa-wand-magic-sparkles"></i></div>
-        <div class="node" style="top:190px; right:20px; color:var(--g); border-color:var(--g)" onclick="UI.toggle('pMagic')"><i class="fas fa-wand-sparkles"></i></div>
-        <div class="node" style="top:250px; right:20px; color:var(--b); border-color:var(--b)" onclick="UI.toggle('pPhr')"><i class="fas fa-comment-dots"></i></div>
-        <div class="node" style="top:310px; right:20px" onclick="UI.toggle('pEmoji')"><i class="fa-solid fa-face-smile"></i></div>
-    </div>
+<!-- 7. الملف والربط الضريبي -->
+<section id="accounts" class="page">
+  <h2>الملف والربط الضريبي</h2>
+  <div class="notice">تجميع حالة الملف الضريبي والمستحقات والإعفاءات والمدفوعات. لا يتم حساب الضريبة أو إثبات السداد في النموذج دون تكامل رسمي مع النظام المالي وقواعد الاستحقاق.</div>
+  <div class="panel"><h3>تحديث بيانات الملف الضريبي</h3><div class="form">
+    <div><label>رقم الملف الضريبي</label><input id="ac_file_no"></div>
+    <div><label>مرجع العقار / الوحدة</label><input id="ac_property_ref"></div>
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="ac_city"></select></div>
+    <div><label>المنطقة</label><input id="ac_area"></div>
+    <div><label>الفترة الضريبية</label><input id="ac_period"></div>
+    <div><label>القيمة الإيجارية المعتمدة</label><input id="ac_rent" type="number" min="0"></div>
+    <div><label>الضريبة وفق النظام الرسمي (إن وردت من تكامل موثوق)</label><input id="ac_tax_due" type="number" min="0"></div>
+    <div><label>حالة الإعفاء</label><select id="ac_exemption"><option>غير محدد</option><option>لا يوجد إعفاء مسجل</option><option>طلب إعفاء قيد الدراسة</option><option>إعفاء معتمد</option><option>إعفاء منتهي</option></select></div>
+    <div><label>حالة السداد</label><select id="ac_payment"><option>غير متاح / غير مربوط</option><option>غير مسدد</option><option>سداد جزئي</option><option>مسدد</option><option>متأخر</option></select></div>
+    <div><label>مرجع مصدر البيانات</label><input id="ac_source_ref"></div>
+  </div><label>ملاحظات / مرجع عملية السداد</label><textarea id="ac_notes"></textarea><button class="primary" onclick="saveTaxAccount()">حفظ حالة الملف</button><div id="accountResult"></div></div>
+  <div class="panel"><h3>الإقرار العقاري الإلكتروني الموحد</h3><div class="form">
+    <div><label>معرّف العقار الموحد</label><input id="dec_uid"></div>
+    <div><label>رقم الملف الضريبي</label><input id="dec_file"></div>
+    <div><label>نوع الإقرار</label><select id="dec_type"><option>إقرار جديد</option><option>تحديث بيانات</option><option>إقرار تصحيحي</option></select></div>
+    <div><label>الفترة الضريبية</label><input id="dec_period"></div>
+    <div><label>تاريخ التقديم</label><input id="dec_date" type="date"></div>
+    <div><label>حالة الإقرار</label><select id="dec_status"><option>مسودة</option><option>مقدم</option><option>قيد المراجعة</option><option>يحتاج استكمال</option><option>تمت المراجعة</option></select></div>
+  </div><label>بيانات أو ملاحظات الإقرار</label><textarea id="dec_notes"></textarea><button class="primary" onclick="saveDeclaration()">حفظ / إرسال الإقرار</button><div id="declarationResult"></div><div id="declarationsTable"></div></div>
+  <div class="panel"><h3>طلبات الإعفاء ورفع الضريبة والحوافز</h3><div class="form">
+    <div><label>معرّف العقار الموحد</label><input id="ex_uid"></div>
+    <div><label>رقم الملف الضريبي</label><input id="ex_file"></div>
+    <div><label>نوع الطلب</label><select id="ex_type"><option>طلب إعفاء</option><option>طلب رفع الضريبة</option><option>طلب تطبيق حافز أو تسهيل</option><option>تجديد / تحديث إعفاء</option></select></div>
+    <div><label>الأساس القانوني / مرجع المستند</label><input id="ex_reference"></div>
+    <div><label>تاريخ الطلب</label><input id="ex_date" type="date"></div>
+    <div><label>الحالة</label><select id="ex_status"><option>جديد</option><option>قيد الفحص</option><option>بانتظار مستندات</option><option>معتمد من المختص</option><option>مرفوض مع بيان السبب</option></select></div>
+  </div><label>مبررات الطلب والمستندات المطلوبة</label><textarea id="ex_notes"></textarea><button class="primary" onclick="saveExemptionRequest()">تسجيل طلب الإعفاء / الحافز</button><div id="exemptionResult"></div><div id="exemptionsTable"></div></div>
+  <div class="panel"><h3>متابعة التحصيل والسداد والمطابقة</h3><div class="form">
+    <div><label>رقم الملف الضريبي</label><input id="pay_file"></div>
+    <div><label>معرّف العقار الموحد</label><input id="pay_uid"></div>
+    <div><label>الفترة</label><input id="pay_period"></div>
+    <div><label>المبلغ الوارد من النظام الرسمي</label><input id="pay_amount" type="number" min="0"></div>
+    <div><label>رقم مرجع الإيصال / العملية</label><input id="pay_receipt"></div>
+    <div><label>تاريخ السداد</label><input id="pay_date" type="date"></div>
+    <div><label>حالة المطابقة</label><select id="pay_status"><option>بانتظار التحقق</option><option>مطابق مع المصدر الرسمي</option><option>اختلاف يحتاج مراجعة</option></select></div>
+  </div><button class="primary" onclick="savePaymentRecord()">تسجيل مرجع السداد</button><div id="paymentResult"></div><div id="paymentsTable"></div><p class="small">لا يتم تحصيل الأموال أو إثبات السداد من هذه الصفحة؛ تسجل مرجع عملية واردة من قناة دفع رسمية بعد التحقق منها.</p></div>
+  <div class="panel"><h3>الإخطارات ومواعيد الاستحقاق</h3><div class="form">
+    <div><label>معرّف العقار الموحد</label><input id="nt_uid"></div>
+    <div><label>رقم الملف / الطلب</label><input id="nt_ref"></div>
+    <div><label>نوع الإخطار</label><select id="nt_type"><option>إخطار نتيجة الحصر</option><option>إخطار التقدير</option><option>إخطار ربط</option><option>تذكير استحقاق</option><option>إخطار طعن / قرار</option><option>طلب استكمال مستندات</option></select></div>
+    <div><label>تاريخ الإرسال</label><input id="nt_date" type="date"></div>
+    <div><label>قناة الإرسال</label><select id="nt_channel"><option>بوابة المواطن</option><option>رسالة نصية عبر تكامل رسمي</option><option>بريد إلكتروني</option><option>قناة حكومية أخرى</option></select></div>
+    <div><label>مرجع إثبات الإخطار</label><input id="nt_proof"></div>
+  </div><label>محتوى الإخطار</label><textarea id="nt_body"></textarea><button class="primary" onclick="saveTaxNotice()">حفظ سجل الإخطار</button><div id="noticeResult"></div><div id="noticesTable"></div></div>
+  <div class="panel"><h3>سجل الملفات الضريبية</h3><button class="secondary" onclick="loadModuleTable('tax_accounts','accountsTable',[['id','المعرف'],['tax_file_no','رقم الملف'],['property_ref','العقار'],['period','الفترة'],['tax_due','الضريبة المسجلة'],['payment_status','السداد'],['exemption_status','الإعفاء']])">تحديث السجلات</button><div id="accountsTable"></div></div>
+</section>
 
-    <div id="pSettings" class="glass" style="top:70px">
-        <label>رابط يوتيوب أو اسم ملف الفيديو:</label>
-        <input type="text" id="ytUrl" placeholder="مثال: v.mp4 أو رابط يوتيوب">
-        <button onclick="App.applyMedia()">تشغيل الآن 🎬</button>
-    </div>
+<!-- 8. VALMAP APPEALS | الطعون والتظلمات -->
+<section id="appeals" class="page">
+  <h2>VALMAP APPEALS | الطعون والتظلمات</h2>
+  <div class="notice">إدارة دورة الاعتراض من الاستلام حتى الإحالة والفحص والقرار والإخطار، مع الالتزام بالمواعيد والإجراءات القانونية المعمول بها.</div>
+  <div class="panel"><h3>تسجيل اعتراض أو تظلم</h3><div class="form">
+    <div><label>رقم الطلب / الطعن</label><input id="ap_code"></div>
+    <div><label>رقم الملف الضريبي</label><input id="ap_tax_file"></div>
+    <div><label>مرجع العقار</label><input id="ap_property_ref"></div>
+    <div><label>اسم مقدم الاعتراض</label><input id="ap_applicant"></div>
+    <div><label>نوع الاعتراض</label><select id="ap_type"><option>اعتراض على الحصر</option><option>اعتراض على بيانات الوحدة</option><option>اعتراض على القيمة الإيجارية المقدرة</option><option>اعتراض على الربط</option><option>طلب تصحيح بيانات</option><option>أخرى</option></select></div>
+    <div><label>تاريخ الاستلام</label><input id="ap_received" type="date"></div>
+    <div><label>تاريخ الإحالة</label><input id="ap_referred" type="date"></div>
+    <div><label>الجهة / اللجنة المختصة</label><input id="ap_committee"></div>
+    <div><label>حالة الاعتراض</label><select id="ap_status"><option>جديد</option><option>قيد الفحص</option><option>بانتظار مستندات</option><option>محال للجنة</option><option>صدر قرار</option><option>تم إخطار مقدم الاعتراض</option><option>مغلق</option></select></div>
+  </div><label>أسباب الاعتراض وملخص المستندات</label><textarea id="ap_reason"></textarea><label>نتيجة الفحص / القرار وأسبابه (عند صدوره)</label><textarea id="ap_decision"></textarea><button class="primary" onclick="saveAppeal()">حفظ الاعتراض</button><div id="appealResult"></div></div>
+  <div class="panel"><h3>مساعد الطعون الذكي</h3><p>يلخص أسباب الاعتراض، ويرتب المستندات، ويكشف البيانات الناقصة أو التناقضات، ويقترح قائمة تحقق للموظف. لا يصدر قرارًا ولا يحدد أحقية الطعن.</p><div class="form">
+    <div><label>رقم الطعن</label><input id="ap_ai_code"></div>
+    <div><label>معرّف العقار الموحد</label><input id="ap_ai_uid"></div>
+  </div><button class="primary" onclick="analyzeAppealAI()">حلل ملف الطعن</button><div id="appealAIResult"></div></div>
+  <div class="panel"><h3>سجل الطعون والتظلمات</h3><button class="secondary" onclick="loadModuleTable('appeals','appealsTable',[['id','المعرف'],['appeal_code','رقم الاعتراض'],['tax_file_no','الملف الضريبي'],['appeal_type','النوع'],['received_date','تاريخ الاستلام'],['status','الحالة']])">تحديث السجلات</button><div id="appealsTable"></div></div>
+</section>
 
-    <div id="pFilter" class="glass" style="top:130px">
-        <button onclick="UI.theme('dark')">🌙 ثيم ليلي</button>
-        <button onclick="UI.theme('light')">☀️ ثيم نهاري</button>
-        <button onclick="UI.filter('hue-rotate(280deg)')">🌸 ثيم وردي</button>
-        <button onclick="UI.filter('none')">❌ إلغاء الفلاتر</button>
-    </div>
+<!-- 9. VALMAP AUDIT | التدقيق والامتثال -->
+<section id="audit" class="page">
+  <h2>VALMAP AUDIT | التدقيق والامتثال الذكي</h2>
+  <div class="notice">مؤشرات تنبيه لمراجعة بشرية، وليست إثبات مخالفة أو اتهامًا. يلزم تسجيل سبب التنبيه ومصدره ونتيجة المراجعة، مع حماية بيانات المواطنين وفصل صلاحيات الاطلاع والتعديل.</div>
+  <div class="panel"><h3>توليد قائمة أولية للحالات التي تحتاج مراجعة</h3><button class="primary" onclick="runTaxAudit()">افحص سجلات VALMAP</button><div id="auditResult"></div></div>
+  <div class="panel"><h3>سجل نتائج التدقيق</h3><button class="secondary" onclick="loadModuleTable('audit_flags','auditTable',[['id','المعرف'],['entity_ref','مرجع السجل'],['flag_type','نوع التنبيه'],['severity','الأولوية'],['review_status','حالة المراجعة']])">تحديث السجلات</button><div id="auditTable"></div></div>
+  <div class="panel"><h3>ضوابط التشغيل المؤسسي المطلوبة</h3><ul><li>صلاحيات حسب الدور: موظف حصر، مراجع، عضو لجنة، مسؤول اعتماد، مدير، دعم فني.</li><li>سجل تدقيق غير قابل للمحو من المستخدم العادي لكل عرض أو تعديل أو اعتماد.</li><li>مصادقة متعددة العوامل وتشفير أثناء النقل والتخزين.</li><li>منع الموظف من اعتماد معاملة أنشأها إذا كانت قواعد الفصل بين المهام تقتضي ذلك.</li><li>نسخ احتياطي وخطة استعادة واختبارات أمنية.</li></ul></div>
+</section>
 
-    <div id="pMagic" class="glass" style="top:190px">
-        <label>عدد العناصر السحرية:</label>
-        <input type="number" id="emojiCount" value="5" max="15">
-        <button onclick="App.triggerMagic()">إطلاق السحر 🧚🏼‍♂️</button>
-    </div>
+<!-- 10. الخريطة وملف المنطقة GIS -->
+<section id="map" class="page">
+  <h2>الخريطة وملف المنطقة</h2>
+  <div class="panel"><div class="form">
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="map_city"></select></div>
+    <div><label>المنطقة</label><input id="map_area"></div>
+  </div><div class="actions"><button class="primary" onclick="loadArea()">اعرض ملف المنطقة</button><button class="secondary" onclick="loadMapPoints()">تحديث نقاط الخريطة</button></div><div id="areaProfile"></div><div id="mapview"></div></div>
+  <div class="panel"><h3>بيانات ملف المنطقة التي يجمعها VALMAP</h3><div class="kpi-grid">
+    <div class="card">العقارات وأنواعها وقيمها</div><div class="card">المدارس والجامعات</div><div class="card">المستشفيات والوحدات الصحية</div><div class="card">الطرق والمحاور والمواصلات</div><div class="card">المياه والصرف والكهرباء</div><div class="card">الاتصالات والإنترنت</div><div class="card">الخدمات الحكومية والتجارية</div><div class="card">الكثافة السكانية إن توفرت</div><div class="card">المخططات واستعمالات الأراضي</div><div class="card">التوسع العمراني عبر السنوات</div><div class="card">المخاطر البيئية والمناخية</div><div class="card">المشروعات والاحتياجات التنموية</div><div class="card">مؤشرات السوق والعقارات المقارنة</div><div class="card">جودة البيانات ومصادرها</div>
+  </div></div>
+  <div class="notice">الخريطة Leaflet مع طبقة OpenStreetMap وتعرض السجلات التي تحتوي على إحداثيات.</div>
+</section>
 
-    <div id="pPhr" class="glass" style="top:250px">
-        <input type="text" id="sPhr" placeholder="اكتب رسالة للشاشة...">
-        <button onclick="App.triggerPhrase()">🔔 إرسال الآن</button>
-    </div>
+<!-- 11. التغيرات والتطور العمراني -->
+<section id="urban" class="page">
+  <h2>التغيرات والتطور العمراني</h2>
+  <div class="panel"><h3>تسجيل تغير مرصود</h3><div class="form">
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="urban_city"></select></div>
+    <div><label>المنطقة</label><input id="urban_area"></div>
+    <div><label>نوع التغير</label><select id="change_type"><option>إنشاء مبنى جديد</option><option>توسع عمراني</option><option>تغيير استخدام أرض</option><option>هدم أو إزالة</option><option>تغير غير معتاد</option></select></div>
+    <div><label>التاريخ</label><input id="c_date" type="date"></div>
+    <div><label>مصدر رصد التغير</label><select id="c_source_type"><option>صور الأقمار الصناعية في سنوات مختلفة</option><option>الخرائط المساحية</option><option>بيانات الجهات المختصة</option><option>المرئيات الجوية الموثقة</option></select></div>
+    <div><label>المصدر / اسم الملف أو الجهة</label><input id="c_source"></div>
+    <div><label>خط العرض</label><input id="c_lat" type="number" step="any"></div>
+    <div><label>خط الطول</label><input id="c_lng" type="number" step="any"></div>
+  </div><label>الوصف</label><textarea id="c_notes"></textarea><div class="actions"><button class="primary" onclick="saveChange()">حفظ التغير</button><button class="secondary" onclick="openProblemFrom('urban','urban_city','urban_area','أخرى')">تحليل أثر التغير العمراني على العقار</button></div></div>
+  <div class="panel"><h3>تحليل مصادر التطور العمراني بالذكاء الاصطناعي</h3><div class="form">
+    <div><label>طريقة التحليل</label><select id="urban_method"><option>صور الأقمار الصناعية في سنوات مختلفة</option><option>الخرائط المساحية</option><option>بيانات الجهات المختصة</option><option>المرئيات الجوية الموثقة</option></select></div>
+    <div><label>السنة الأقدم</label><input id="urban_year_old" type="number" placeholder="2020"></div>
+    <div><label>السنة الأحدث</label><input id="urban_year_new" type="number" placeholder="2025"></div>
+  </div><div class="actions"><button class="secondary" onclick="showPage('intelligence')">الانتقال إلى أدوات الرصد والمقارنة الفضائية في المختبر</button></div></div>
+  <div class="panel"><h3>حساب التطور العمراني</h3><div class="form">
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="u_city"></select></div>
+    <div><label>المنطقة/النطاق</label><input id="u_area"></div>
+    <div><label>المساحة السابقة كم²</label><input id="u_old" type="number" step="any"></div>
+    <div><label>المساحة الحالية كم²</label><input id="u_new" type="number" step="any"></div>
+    <div><label>عدد السنوات</label><input id="u_years" type="number" step="any"></div>
+    <div><label>السنة الأولى</label><input id="u_y1"></div>
+    <div><label>السنة الثانية</label><input id="u_y2"></div>
+    <div><label>السكان سابقًا</label><input id="u_pop_old" type="number"></div>
+    <div><label>السكان حاليًا</label><input id="u_pop_new" type="number"></div>
+    <div><label>حالة المخطط</label><select id="u_plan"><option>معتمد</option><option>قيد التحديث</option><option>غير متاح</option></select></div>
+  </div><button class="primary" onclick="saveUrban()">احسب واحفظ التطور</button><div id="urbanResult"></div></div>
+  <div class="panel"><div id="urbanTable"></div><div id="changesTable"></div></div>
+</section>
 
-    <div id="pEmoji" class="glass">
-        <div id="emojiGrid"></div>
-    </div>
+<!-- 12. البنية التحتية والخدمات -->
+<section id="services" class="page">
+  <h2>البنية التحتية والخدمات</h2>
+  <div class="panel"><h3>تسجيل خدمة أو مرفق</h3><div class="form">
+    <div><label>اسم الخدمة/المرفق</label><input id="s_name"></div>
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="s_city"></select></div>
+    <div><label>المنطقة</label><input id="s_area"></div>
+    <div><label>النوع</label><select id="s_type"><option>طريق رئيسي</option><option>طريق فرعي</option><option>مدرسة</option><option>مستشفى</option><option>وحدة صحية</option><option>مياه</option><option>صرف صحي</option><option>كهرباء</option><option>اتصالات وإنترنت</option><option>نقل ومواصلات</option><option>خدمة عامة أو تجارية</option></select></div>
+    <div><label>الحالة</label><select id="s_status"><option>جيدة</option><option>متوسطة</option><option>ضعيفة</option><option>متوقفة</option><option>تحت الإنشاء</option></select></div>
+    <div><label>السعة</label><input id="s_capacity"></div>
+    <div><label>خط العرض</label><input id="s_lat" type="number" step="any"></div>
+    <div><label>خط الطول</label><input id="s_lng" type="number" step="any"></div>
+    <div><label>مصدر البيانات</label><input id="s_source"></div>
+  </div><label>ملاحظات</label><textarea id="s_notes"></textarea><div class="actions"><button class="primary" onclick="saveService()">حفظ الخدمة</button><button class="secondary" onclick="openProblemFrom('services','s_city','s_area','خدمات وبنية تحتية')">تحليل مشكلة في خدمة أو مرفق</button></div></div>
+  <div class="panel"><h3>تقييم كفاية البنية التحتية والخدمات في المنطقة</h3><div class="form">
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="infra_city"></select></div>
+    <div><label>المنطقة</label><input id="infra_area"></div>
+    <div><label>عدد السكان المستهدف (إن توفر)</label><input id="infra_population" type="number"></div>
+  </div><button class="primary" onclick="assessInfrastructure()">حلل كفاية الخدمات واقترح الأولويات</button><div id="infraAssessment"></div></div>
+  <div class="panel"><h3>سجل الخدمات</h3><div id="servicesTable"></div></div>
+</section>
 
-    <div id="pAdmin" class="glass" style="top:70px; border-color: var(--g); z-index: 10000;">
-        <input type="password" id="adminPass" placeholder="كلمة السر...">
-        <button onclick="App.checkAdmin()">دخول 🚀</button>
-    </div>
+<!-- 13. المخاطر البيئية والمناخية + جزء الحريق والتنبيه -->
+<section id="risks" class="page">
+  <h2>المخاطر البيئية والمناخية والتنبيه والحوادث</h2>
+  <div class="panel"><h3>تسجيل خطر بيئي أو مناخي</h3><div class="form">
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="r_city"></select></div>
+    <div><label>المنطقة</label><input id="r_area"></div>
+    <div><label>نوع الخطر</label><select id="r_type"><option>السيول</option><option>تجمع المياه</option><option>التآكل الساحلي</option><option>ارتفاع الحرارة</option><option>التصحر</option><option>تغير الغطاء النباتي</option><option>أخرى</option></select></div>
+    <div><label>درجة الخطر</label><select id="r_level"><option>منخفض</option><option>متوسط</option><option>مرتفع</option><option>حرج</option></select></div>
+    <div><label>التاريخ</label><input id="r_date" type="date"></div>
+    <div><label>المصدر</label><input id="r_source"></div>
+    <div><label>خط العرض</label><input id="r_lat" type="number" step="any"></div>
+    <div><label>خط الطول</label><input id="r_lng" type="number" step="any"></div>
+  </div><label>الوصف</label><textarea id="r_notes"></textarea><div class="actions"><button class="primary" onclick="saveRisk()">حفظ الخطر</button><button class="secondary" onclick="openProblemFrom('risks','r_city','r_area','مخاطر بيئية')">تحليل خطر يؤثر على العقار أو المنطقة</button></div></div>
+  <div class="panel"><h3>التنبيه المكاني والحوادث (الحريق والتنبيه)</h3><p>يمكن فتح إحداثيات العقار على Google Maps ومشاركة موقعه.</p><div class="form">
+    <div><label>المحافظة / المدينة</label><select class="gov-select" id="incident_city"></select></div>
+    <div><label>المنطقة</label><input id="incident_area" placeholder="المنطقة أو الشارع"></div>
+    <div><label>نوع البلاغ</label><select id="incident_type"><option>حريق</option><option>اشتباه ماس كهربائي</option><option>دخان أو رائحة احتراق</option><option>خطر آخر</option></select></div>
+    <div><label>وصف البلاغ</label><input id="incident_notes" placeholder="وصف مختصر ومكان الخطر"></div>
+  </div><div class="actions"><button class="secondary" onclick="openGoogleMapForProperty()">فتح الموقع على Google Maps</button><button class="primary" onclick="createIncidentAlert()">تسجيل تنبيه / بلاغ تجريبي</button></div><div id="incidentResult"></div><div class="warn">عند وجود خطر حقيقي اتصل بالطوارئ والجهات المختصة فورًا.</div></div>
+  <div class="panel"><h3>سجل المخاطر</h3><div id="risksTable"></div></div>
+</section>
 
-    <div id="eZone"></div>
+<!-- 14. احتياجات التنمية والمشروعات -->
+<section id="development" class="page">
+  <h2>احتياجات التنمية والمشروعات</h2>
+  <div class="panel"><h3>تسجيل احتياج تنموي</h3><div class="form">
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="n_city"></select></div>
+    <div><label>المنطقة</label><input id="n_area"></div>
+    <div><label>نوع الاحتياج</label><select id="n_type"><option>طريق</option><option>مدرسة</option><option>وحدة صحية</option><option>مياه</option><option>صرف صحي</option><option>كهرباء</option><option>حماية ساحلية</option><option>تطوير عمراني</option><option>نقل ومواصلات</option><option>أخرى</option></select></div>
+    <div><label>الأولوية</label><select id="n_priority"><option>منخفضة</option><option>متوسطة</option><option>مرتفعة</option><option>عاجلة</option></select></div>
+    <div><label>السكان المستفيدون</label><input id="n_beneficiaries" type="number"></div>
+    <div><label>التكلفة التقديرية جنيه</label><input id="n_cost" type="number"></div>
+  </div><label>المبررات</label><textarea id="n_reason"></textarea><button class="primary" onclick="saveNeed()">حفظ الاحتياج</button></div>
+  <div class="panel"><h3>تسجيل مشروع تنموي</h3><div class="form">
+    <div><label>اسم المشروع</label><input id="j_name"></div>
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="j_city"></select></div>
+    <div><label>المنطقة</label><input id="j_area"></div>
+    <div><label>نوع المشروع/الاحتياج المرتبط</label><input id="j_type"></div>
+    <div><label>معرّف الاحتياج المرتبط (اختياري)</label><input id="j_need_id"></div>
+    <div><label>الجهة المسؤولة</label><input id="j_owner"></div>
+    <div><label>تاريخ البداية</label><input id="j_start" type="date"></div>
+    <div><label>النهاية المتوقعة</label><input id="j_end" type="date"></div>
+    <div><label>نسبة الإنجاز %</label><input id="j_progress" type="number" min="0" max="100"></div>
+    <div><label>الحالة</label><select id="j_status"><option>مقترح</option><option>قيد التنفيذ</option><option>مكتمل</option><option>متأخر</option><option>متوقف</option></select></div>
+  </div><label>ملاحظات</label><textarea id="j_notes"></textarea><div class="actions"><button class="primary" onclick="saveProject()">حفظ المشروع</button><button class="secondary" onclick="openProblemFrom('development','n_city','n_area','خدمات وبنية تحتية')">تحليل مشكلة تنموية وربطها بالمشروعات</button></div></div>
+  <div class="panel"><div id="needsProjectsTable"></div></div>
+</section>
 
-    <script>
-        const _0xP = "Ha20262025@"; 
-        
-        // 2. كود الـ Smartlink (تم تحديث الرابط هنا ليستخدم في الفتح التلقائي)
-        const ADSTERRA_LINK = "https://www.profitablecpmratenetwork.com/ztu8rjis?key=7f8966471c552113c814798a49ba7d32"; 
-        
-        let _sec = 0;
-        let firstClick = false;
-        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-          
-        const Sound = {
-            play: (emoji) => {
-                const now = audioCtx.currentTime;
-                const o = audioCtx.createOscillator(); const g = audioCtx.createGain();
-                o.connect(g); g.connect(audioCtx.destination);
-                o.type = 'sine'; o.frequency.setValueAtTime(1000, now);
-                g.gain.setValueAtTime(0.1, now); g.gain.linearRampToValueAtTime(0, now + 0.1);
-                o.start(); o.stop(now + 0.1);
+<!-- 15. تحليل الأولويات التنموية -->
+<section id="analysis" class="page">
+  <h2>تحليل الأولويات التنموية</h2>
+  <div class="panel"><div class="form">
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="da_city"></select></div>
+    <div><label>المنطقة</label><input id="da_area" placeholder="اكتب اسم المنطقة كما سُجل في بقية الصفحات"></div>
+  </div><div class="actions"><button class="primary" onclick="runDevelopmentAnalysis()">حلّل المنطقة</button></div></div>
+  <div id="analysisSummary" class="grid"></div>
+  <div class="panel"><h3>ترتيب الاحتياجات وأسباب الدرجة</h3><div id="analysisResults">أدخل المدينة والمنطقة ثم اضغط تحليل المنطقة.</div></div>
+  <div class="panel"><h3>منهجية وحدود التحليل</h3><div id="analysisLimits"></div></div>
+</section>
+
+<!-- 16. حل المشكلات العقارية الذكي -->
+<section id="problem" class="page">
+  <h2>حل المشكلات العقارية الذكي – VALMAP AI</h2>
+  <div class="panel"><h3>تسجيل المشكلة</h3><div class="form">
+    <div><label>اسم/رقم العقار (اختياري)</label><input id="ps_name"></div>
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="ps_city"></select></div>
+    <div><label>المنطقة</label><input id="ps_area"></div>
+    <div><label>نوع العقار</label><select id="ps_type"><option>شقة</option><option>فيلا</option><option>أرض</option><option>تجاري</option><option>إداري</option><option>صناعي</option><option>غير محدد</option></select></div>
+    <div><label>تصنيف المشكلة</label><select id="ps_category"><option>مشكلة إنشائية</option><option>رطوبة أو تسرب مياه</option><option>كهرباء</option><option>خدمات وبنية تحتية</option><option>تقييم أو قيمة عقارية</option><option>مخاطر بيئية</option><option>أخرى</option></select></div>
+    <div><label>درجة الخطورة المبلّغ عنها</label><select id="ps_severity"><option>منخفضة</option><option selected>متوسطة</option><option>مرتفعة</option><option>عاجلة</option></select></div>
+  </div><label>اشرح المشكلة بالتفصيل</label><textarea id="ps_description" placeholder="مثال: توجد شروخ مائلة تتسع في الحائط بجوار العمود منذ أسبوعين..."></textarea><div class="actions"><button class="primary" onclick="solvePropertyProblem()">حلّل المشكلة واجمع نتائج الخدمات</button></div></div>
+  <div id="problemResult"></div>
+</section>
+
+<!-- 17. مختبر الذكاء والتحليل المكاني -->
+<section id="intelligence" class="page">
+  <h2>مختبر الذكاء والتحليل المكاني</h2>
+  <div class="panel"><h3>أولًا: التحليل المكاني للخدمات حول العقار</h3><div class="form">
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="sp_city"></select></div>
+    <div><label>المنطقة</label><input id="sp_area"></div>
+    <div><label>خط عرض العقار</label><input id="sp_lat" type="number" step="any"></div>
+    <div><label>خط طول العقار</label><input id="sp_lon" type="number" step="any"></div>
+    <div><label>نطاق البحث بالمتر</label><input id="sp_radius" type="number" value="3000"></div>
+  </div><button class="primary" onclick="runSpatialAnalysis()">احسب أقرب الخدمات</button><div id="spatialResult"></div></div>
+  <div class="panel"><h3>ثانيًا: تدقيق جودة البيانات ومصادرها</h3><div class="form">
+    <div><label>المدينة / المحافظة (اختياري)</label><select class="gov-select" id="dq_city"></select></div>
+    <div><label>المنطقة (اختياري)</label><input id="dq_area"></div>
+  </div><button class="primary" onclick="runDataQuality()">افحص جودة قاعدة البيانات</button><div id="qualityResult"></div></div>
+  <div class="panel"><h3>ثالثًا: تعلم آلي تجريبي لتقدير سعر المتر</h3><div class="form">
+    <div><label>المدينة / المحافظة (اختياري)</label><select class="gov-select" id="ml_city"></select></div>
+    <div><label>المنطقة (اختياري)</label><input id="ml_area"></div>
+  </div><button class="primary" onclick="runMarketModel()">درّب واختبر نموذج السوق</button><div id="mlResult"></div></div>
+  <div class="panel"><h3>رابعًا: فحص جودة صورة العقار</h3><input id="propertyImage" type="file" accept="image/*"><button class="primary" onclick="inspectPropertyImage()">افحص الصورة</button><div id="imageResult"></div></div>
+  <div class="panel"><h3>خامسًا: مقارنة مرئيتين فضائيتين (GeoTIFF)</h3><div class="form">
+    <div><label>المرئية الأقدم</label><input id="satBefore" type="file" accept=".tif,.tiff"></div>
+    <div><label>المرئية الأحدث</label><input id="satAfter" type="file" accept=".tif,.tiff"></div>
+    <div><label>عتبة التغير</label><input id="satThreshold" type="number" step="0.01" value="0.12"></div>
+  </div><button class="primary" onclick="compareSatelliteImages()">قارن المرئيتين</button><div id="satResult"></div></div>
+  <div class="panel"><h3>سادسًا: مساعد لغوي مرتبط ببيانات VALMAP</h3><label>السؤال</label><textarea id="llmQuestion" placeholder="حلل وضع المنطقة وحدد ما تدعمه البيانات وما ينقصها..."></textarea><button class="primary" onclick="askConfiguredAI()">حلل بالذكاء الاصطناعي</button><div id="llmResult"></div></div>
+  <div class="panel"><h3>سابعًا: رصد التغير العمراني والمباني الجديدة بالأقمار الصناعية</h3><div class="form">
+    <div><label>المدينة / المنطقة</label><input id="sat_area_name"></div>
+    <div><label>الفترة السابقة</label><input id="sat_period_old" type="date"></div>
+    <div><label>الفترة الأحدث</label><input id="sat_period_new" type="date"></div>
+    <div><label>مصدر المرئيات</label><select id="sat_provider"><option>مرئيات مرخصة / رسمية</option><option>Sentinel-2</option><option>Landsat</option><option>مصدر حكومي متاح</option><option>أخرى</option></select></div>
+    <div><label>نطاق / مرجع المنطقة المكاني</label><input id="sat_aoi" placeholder="رابط أو معرّف ملف حدود GeoJSON"></div>
+    <div><label>نوع الرصد</label><select id="sat_task"><option>كشف إنشاء مبانٍ جديدة</option><option>رصد توسع عمراني</option><option>رصد هدم أو إزالة</option><option>تغير استخدام الأرض</option><option>تغير الغطاء الأرضي</option></select></div>
+  </div><button class="primary" onclick="runSatelliteMonitoring()">إرسال مهمة الرصد المكاني</button><div id="satMonitorResult"></div></div>
+  <div class="panel"><h3>ثامنًا: الذكاء الاصطناعي المساند لكل خدمة</h3><div class="form">
+    <div><label>الخدمة المطلوب تحليلها</label><select id="ai_service"><option value="inventory">الحصر العقاري</option><option value="tax">التقدير الإيجاري والضريبة</option><option value="accounts">الإقرار والربط والتحصيل</option><option value="appeals">الطعون والتظلمات</option><option value="field">اللجان والمعاينات</option><option value="gis">التحليل الجغرافي</option><option value="satellite">المرئيات الفضائية</option><option value="audit">التدقيق والامتثال</option></select></div>
+    <div><label>مرجع العقار الموحد (اختياري)</label><input id="ai_uid"></div>
+  </div><label>المطلوب من المساعد</label><textarea id="ai_service_question" placeholder="لخص الملف، اكتشف النواقص، أو جهز مسودة تقرير مع ذكر مصادر البيانات..."></textarea><button class="primary" onclick="runServiceAI()">تشغيل المساعد على الخدمة المحددة</button><div id="serviceAIResult"></div></div>
+</section>
+
+<!-- 18. مساعد VALMAP -->
+<section id="assistant" class="page">
+  <h2>مساعد VALMAP</h2>
+  <div class="panel"><div class="form">
+    <div><label>المدينة / المحافظة (اختياري)</label><select class="gov-select" id="a_city"></select></div>
+    <div><label>المنطقة (اختياري)</label><input id="a_area"></div>
+    <div><label>سؤالك</label><input id="a_q" placeholder="ما الخدمات والمخاطر المسجلة في المنطقة؟"></div>
+  </div><button class="primary" onclick="askAssistant()">اسأل عن البيانات</button><div id="answer"></div></div>
+</section>
+
+<!-- 19. التقارير والتصدير -->
+<section id="reports" class="page">
+  <h2>التقارير والتصدير</h2>
+  <div class="panel"><div class="form">
+    <div><label>المدينة / المحافظة (اختياري)</label><select class="gov-select" id="e_city"></select></div>
+    <div><label>المنطقة (اختياري)</label><input id="e_area"></div>
+  </div><div class="actions"><button class="primary" onclick="exportFile('json')">تصدير JSON</button><button class="primary" onclick="exportFile('docx')">تصدير Word DOCX</button></div></div>
+</section>
+
+<!-- 20. بوابة المواطن والموظف -->
+<section id="gov" class="page">
+  <h2>VALMAP GOV SERVICES | تطوير الخدمات الحكومية</h2>
+  <div class="panel"><h3>بوابة المواطن – تقديم طلب خدمة</h3><div class="form">
+    <div><label>اسم مقدم الطلب</label><input id="g_name"></div>
+    <div><label>وسيلة تواصل (اختياري)</label><input id="g_contact"></div>
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="g_city" data-default="الإسكندرية"></select></div>
+    <div><label>المنطقة</label><input id="g_area"></div>
+    <div><label>نوع الخدمة</label><select id="g_type" onchange="handleGovTypeChange(this.value)"><option>طلب تقييم عقاري</option><option>استعلام استرشادي عن الرسوم</option><option>تحديث بيانات عقار</option><option>طلب مراجعة مستندات</option><option>اعتراض على تقييم</option></select></div>
+    <div><label>رقم العقار إن وجد</label><input id="g_property"></div>
+  </div><label>تفاصيل الطلب</label><textarea id="g_details"></textarea><div><label>إرفاق مستندات (PDF أو صور)</label><input id="g_attachments" type="file" accept=".pdf,image/*" multiple></div><div class="actions"><button class="primary" onclick="submitGovRequest()">إرسال الطلب</button></div><div id="govSubmitResult"></div></div>
+  <div class="panel"><h3>مركز الموظف – مراجعة الطلبات</h3><div class="actions"><button class="secondary" onclick="loadGovRequests()">تحديث قائمة الطلبات</button></div><div id="govRequests"></div><div class="panel"><h3>مساعد مراجعة الموظف الذكي</h3><div class="form">
+    <div><label>رقم الطلب</label><input id="review_request_id" placeholder="أدخل رقم الطلب"></div>
+  </div><button class="primary" onclick="reviewGovRequest()">افحص الطلب واقترح إجراءات المراجعة</button><div id="employeeReviewResult"></div></div></div>
+  <div class="panel"><h3>الشكاوى والاعتراضات</h3><div class="form">
+    <div><label>المدينة / المحافظة</label><select class="gov-select" id="c_city" data-default="الإسكندرية"></select></div>
+    <div><label>المنطقة</label><input id="c_area"></div>
+    <div><label>رقم الطلب (اختياري)</label><input id="c_request"></div>
+    <div><label>نوع الشكوى</label><select id="c_type"><option>تأخير في الخدمة</option><option>خطأ في البيانات</option><option>اعتراض على التقييم</option><option>صعوبة في الإجراءات</option><option>أخرى</option></select></div>
+  </div><label>وصف الشكوى</label><textarea id="c_details"></textarea><button class="primary" onclick="submitGovComplaint()">تسجيل الشكوى</button><div id="govComplaints"></div></div>
+  <div class="panel"><h3>مؤشرات جودة الخدمة</h3><div id="govMetrics" class="grid"></div></div>
+</section>
+
+</main></div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const EGYPT_GOVERNORATES=[
+  'القاهرة','الجيزة','الإسكندرية','مطروح','الدقهلية','الشرقية','الغربية',
+  'المنوفية','البحيرة','كفر الشيخ','القليوبية','الفيوم','بني سويف','المنيا',
+  'أسيوط','سوهاج','قنا','الأقصر','أسوان','البحر الأحمر','الوادي الجديد',
+  'شمال سيناء','جنوب سيناء','بورسعيد','السويس','الإسماعيلية','دمياط'
+];
+
+function populateGovernorates(){
+  document.querySelectorAll('select.gov-select').forEach(sel=>{
+    const def=sel.dataset.default||'';
+    sel.innerHTML='<option value="">اختر المحافظة / المدينة</option>'+EGYPT_GOVERNORATES.map(g=>`<option value="${g}"${g===def?' selected':''}>${g}</option>`).join('');
+  });
+}
+populateGovernorates();
+
+const API='/api/';
+const $=id=>document.getElementById(id);
+const val=id=>$(id)?$(id).value.trim():'';
+const num=id=>{if(!$(id))return null;const v=$(id).value.trim();if(v==='')return null;const n=Number(v);return Number.isFinite(n)?n:null;};
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const normStr=s=>String(s??'').trim().replace(/\s+/g,' ').toLowerCase();
+const matchLoc=(row,city,area)=>(!city||normStr(row.city)===normStr(city))&&(!area||normStr(row.area).includes(normStr(area)));
+
+function showToast(msg,type='info'){
+  const box=$('toastContainer');if(!box)return;
+  const el=document.createElement('div');
+  el.className='toast'+(type==='warn'?' warn-toast':type==='err'?' err-toast':'');
+  el.textContent=msg;
+  box.appendChild(el);
+  setTimeout(()=>{el.style.opacity='0';el.style.transition='opacity .3s';setTimeout(()=>el.remove(),320);},3600);
+}
+
+function makeUnifiedId(){
+  return 'VALMAP-'+(crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,8)).toUpperCase();
+}
+
+function authHeaders(extra={}){const h={...extra};const token=localStorage.getItem('valmap_access_token');if(token)h.Authorization='Bearer '+token;return h}
+async function api(path,opts={}){const headers=authHeaders({'Content-Type':'application/json',...(opts.headers||{})});const r=await fetch(API+path,{...opts,headers});if(!r.ok){let t=await r.text();throw Error(t)}return r.json()}
+
+async function initVALMAPAuth(){try{const c=await fetch(API+'config').then(r=>r.json());const status=$('authStatus');if(c.auth_required){$('authControls').style.display='inline-flex';if(localStorage.getItem('valmap_access_token')){try{const u=await api('auth/me');status.textContent='متصل: '+(u.full_name||u.username)+' — '+u.role;$('logoutButton').style.display='inline-block';}catch(e){localStorage.removeItem('valmap_access_token');status.textContent='يلزم تسجيل الدخول';}}else status.textContent='المصادقة مفعلة — سجّل الدخول';}else{status.textContent='متصل بملف VALMAP AI المدمج (FastAPI + SQLite)';}if(!c.ai_configured)status.textContent+=' | الذكاء الاصطناعي يعمل بالوضع التحليلي المحلي';}catch(e){$('authStatus').textContent='الخادم غير متصل؛ يعمل التطبيق بالتخزين المحلي المؤقت.'}}
+async function loginVALMAP(){try{const r=await fetch(API+'auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('authUsername').value.trim(),password:$('authPassword').value})});if(!r.ok)throw Error(await r.text());const d=await r.json();localStorage.setItem('valmap_access_token',d.access_token);$('authPassword').value='';await initVALMAPAuth();showToast('تم تسجيل الدخول بنجاح');}catch(e){showToast('تعذر تسجيل الدخول: '+e.message,'err')}}
+function logoutVALMAP(){localStorage.removeItem('valmap_access_token');$('logoutButton').style.display='none';$('authStatus').textContent='تم تسجيل الخروج';initVALMAPAuth();showToast('تم تسجيل الخروج')}
+
+function showPage(id){document.querySelectorAll('.page').forEach(x=>x.classList.remove('active'));$(id).classList.add('active');document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active',b.dataset.page===id));refreshPage(id)}
+document.querySelectorAll('nav button[data-page]').forEach(b=>b.onclick=()=>showPage(b.dataset.page));
+function table(rows,cols){if(!rows.length)return '<p>لا توجد سجلات حتى الآن.</p>';return '<table><thead><tr>'+cols.map(c=>'<th>'+c[1]+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+cols.map(c=>'<td>'+esc(r[c[0]]??'—')+'</td>').join('')+'</tr>').join('')+'</tbody></table>'}
+
+function getLocalRows(name){try{return JSON.parse(localStorage.getItem('valmap_demo_'+name)||'[]')}catch(_){return []}}
+async function getRows(name){
+  try{
+    const rows=await api(name);
+    if(Array.isArray(rows))return rows;
+    throw Error('استجابة غير متوقعة من الخادم');
+  }catch(_){
+    return getLocalRows(name);
+  }
+}
+const getModuleRows=getRows;
+
+async function save(tableName,data){
+  const now=new Date().toISOString();
+  const payload={...data,created_at:data.created_at||now,updated_at:now};
+  try{
+    const res=await api(tableName,{method:'POST',body:JSON.stringify({data:payload})});
+    return {...res,id:res?.id??res?.data?.id??('API-'+Date.now()),storage:'server',local_demo:false};
+  }catch(error){
+    const rows=getLocalRows(tableName);
+    const row={...payload,id:'LOCAL-'+Date.now(),_storage:'local_demo',storage:'local_demo'};
+    rows.unshift(row);
+    localStorage.setItem('valmap_demo_'+tableName,JSON.stringify(rows));
+    return {id:row.id,local_demo:true,storage:'local_demo',server_error:error.message};
+  }
+}
+const saveModule=save;
+
+function validCoords(lat,lon){return lat!==null&&lat!==undefined&&String(lat).trim()!==''&&lon!==null&&lon!==undefined&&String(lon).trim()!==''&&Number.isFinite(Number(lat))&&Number.isFinite(Number(lon))&&Math.abs(Number(lat))<=90&&Math.abs(Number(lon))<=180}
+
+function haversineKm(lat1,lon1,lat2,lon2){
+  const R=6371,toRad=x=>x*Math.PI/180;
+  const dLat=toRad(Number(lat2)-Number(lat1));
+  const dLon=toRad(Number(lon2)-Number(lon1));
+  const a=Math.sin(dLat/2)**2+Math.cos(toRad(Number(lat1)))*Math.cos(toRad(Number(lat2)))*Math.sin(dLon/2)**2;
+  return 2*R*Math.asin(Math.min(1,Math.sqrt(a)));
+}
+
+function median(a){
+  if(!Array.isArray(a)||!a.length)return null;
+  const s=[...a].map(Number).filter(Number.isFinite).sort((x,y)=>x-y);
+  if(!s.length)return null;
+  const m=Math.floor(s.length/2);
+  return s.length%2?s[m]:(s[m-1]+s[m])/2;
+}
+
+function computeLocalValuation(d,comps,marketRows=[]){
+  const sqm=Number(d.area_sqm)||0;
+  const validComps=comps.filter(x=>Number.isFinite(x)&&x>0);
+  const compMedian=median(validComps);
+  const areaVerifiedSales=marketRows
+    .filter(x=>matchLoc(x,d.city,d.area)&&normStr(x.property_type)===normStr(d.property_type)&&x.price_kind==='بيع فعلي موثق'&&Number(x.price_per_sqm)>0)
+    .map(x=>Number(x.price_per_sqm));
+  const verifiedMedian=median(areaVerifiedSales);
+
+  let meterRate=0,rateSource='غير محدد';
+  if(Number(d.base_price_per_sqm)>0){
+    meterRate=Number(d.base_price_per_sqm);
+    rateSource='سعر المتر المرجعي المدخل مباشرة';
+  }else if(compMedian!==null){
+    meterRate=compMedian;
+    rateSource='وسيط أسعار المقارنات المدخلة';
+  }else if(verifiedMedian!==null){
+    meterRate=verifiedMedian;
+    rateSource='وسيط صفقات البيع الفعلي الموثق بالمنطقة';
+  }
+
+  const loc=Number.isFinite(d.location_factor)&&d.location_factor>0?d.location_factor:1;
+  const inf=Number.isFinite(d.infrastructure_factor)&&d.infrastructure_factor>0?d.infrastructure_factor:1;
+  const grw=Number.isFinite(d.urban_growth_factor)&&d.urban_growth_factor>0?d.urban_growth_factor:1;
+  const combinedFactor=+(loc*inf*grw).toFixed(4);
+  const estimated=Math.round(sqm*meterRate*combinedFactor);
+  const minVal=Math.round(estimated*0.9);
+  const maxVal=Math.round(estimated*1.1);
+  const fields=[d.name,d.city,d.area,d.property_type,d.area_sqm,meterRate||null,d.latitude,d.longitude,d.source,d.source_date];
+  const completeness=Math.round((fields.filter(v=>v!==null&&v!==undefined&&String(v).trim()!==''&&v!==0).length/fields.length)*100);
+  return {
+    estimated_value:estimated,
+    valuation_range:{minimum:minVal,maximum:maxVal},
+    input_completeness_score:completeness,
+    calculation_method:'local_formula_fallback',
+    meter_rate_source:rateSource,
+    applied_meter_rate:meterRate,
+    comparable_median_per_sqm:compMedian,
+    verified_area_sales_count:areaVerifiedSales.length,
+    combined_factor:combinedFactor,
+    factors:{location:loc,infrastructure:inf,urban_growth:grw}
+  };
+}
+
+function openGoogleMapForProperty(){
+  const lat=num('p_lat')??num('r_lat')??num('sv_lat')??num('c_lat');
+  const lon=num('p_lng')??num('r_lng')??num('sv_lon')??num('c_lng');
+  if(!validCoords(lat,lon)){showToast('أدخل إحداثيات صحيحة أولًا لفتح الموقع على الخريطة.','warn');return;}
+  window.open(`https://www.google.com/maps/search/?api=1&query=${lat},${lon}`,'_blank','noopener');
+}
+const openGoogleMapForSelectedPoint=openGoogleMapForProperty;
+
+function transferPropertyToSurvey(){
+  const uid=val('p_uid')||makeUnifiedId();
+  $('p_uid').value=uid;
+  $('sv_uid').value=uid;
+  $('link_uid').value=uid;
+  $('sv_building_ref').value=val('p_name');
+  $('link_building').value=val('p_name');
+  $('sv_city').value=val('p_city');
+  $('sv_area').value=val('p_area');
+  $('sv_area_sqm').value=val('p_size');
+  $('sv_lat').value=val('p_lat');
+  $('sv_lon').value=val('p_lng');
+  showPage('survey');
+  showToast('تم نقل بيانات العقار والمعرّف الموحد إلى الحصر الضريبي');
+}
+
+function handleGovTypeChange(type){
+  if(type==='اعتراض على تقييم'){
+    $('ap_property_ref').value=val('g_property');
+    $('ap_applicant').value=val('g_name');
+    $('ap_type').value='اعتراض على القيمة الإيجارية المقدرة';
+    $('ap_reason').value=val('g_details');
+    showPage('appeals');
+    showToast('تم فتح قسم الطعون والتظلمات ونقل بيانات الاعتراض المبدئية');
+  }
+}
+
+async function calculatePropertyDistances(){
+ try{const lat=num('p_lat'),lon=num('p_lng');if(!validCoords(lat,lon))throw Error('أدخل خط العرض والطول الصحيحين للعقار أولًا.');
+ const services=await getRows('services');const categories=[{types:['مدرسة','جامعة'],id:'p_school',label:'مدرسة'},{types:['مستشفى','وحدة صحية'],id:'p_hospital',label:'مستشفى/وحدة صحية'},{types:['طريق رئيسي','طريق فرعي'],id:'p_road',label:'طريق'}];let lines=[];
+ for(const c of categories){const candidates=services.filter(x=>c.types.includes(x.type)&&validCoords(x.latitude,x.longitude));if(!candidates.length){lines.push(`لا توجد إحداثيات مسجلة لخدمة ${c.label}.`);continue;}const nearest=candidates.map(x=>({...x,distance:haversineKm(lat,lon,Number(x.latitude),Number(x.longitude))})).sort((a,b)=>a.distance-b.distance)[0];$(c.id).value=nearest.distance.toFixed(2);lines.push(`أقرب ${c.label}: ${esc(nearest.name||nearest.type)} — ${nearest.distance.toFixed(2)} كم.`);}
+ $('distanceResult').innerHTML='<div class="good">'+lines.join('<br>')+'<br>المسافة إلى البحر تُدخل من بيانات ساحل/شاطئ موثق أو تحسب بعد تسجيل نقاط الساحل كخدمات جغرافية.</div>';
+ showToast('تم حساب المسافات المتاحة من الإحداثيات');
+ }catch(e){$('distanceResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>';showToast(e.message,'warn')}}
+
+async function createIncidentAlert(){
+  const city=val('incident_city')||val('r_city')||val('p_city');
+  const area=val('incident_area')||val('r_area')||val('p_area');
+  const type=val('incident_type'),notes=val('incident_notes'),lat=num('p_lat')??num('r_lat'),lon=num('p_lng')??num('r_lng');
+  const saved=await save('incident_alerts',{city,area,type,notes,latitude:lat,longitude:lon});
+  const mapLink=validCoords(lat,lon)?`<br><a target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${lat},${lon}">فتح الموقع على Google Maps</a>`:'';
+  $('incidentResult').innerHTML=`<div class="warn"><b>${saved.local_demo?'بلاغ تجريبي مسجل محليًا:':'تم إرسال البلاغ إلى الخادم:'}</b> ${esc(type)} — ${esc(city||'')}${area?' / '+esc(area):''} — ${esc(notes||'لا يوجد وصف')}<br>رقم السجل: ${esc(saved.id)}${validCoords(lat,lon)?` | الإحداثيات: ${lat}, ${lon}`:''}${mapLink}<br>هذا ليس بلاغ طوارئ مرسلًا إلى جهة رسمية.</div>`;
+  showToast('تم تسجيل التنبيه','warn');
+}
+
+async function buildMarketAlert(newRecord){
+ const rows=await getRows('market');const same=rows.filter(x=>matchLoc(x,newRecord.city,newRecord.area)&&normStr(x.property_type)===normStr(newRecord.property_type)&&Number(x.price_per_sqm)>0);
+ const sales=same.filter(x=>x.price_kind==='بيع فعلي موثق').map(x=>Number(x.price_per_sqm));const ads=same.filter(x=>x.price_kind==='إعلان').map(x=>Number(x.price_per_sqm));const estimates=same.filter(x=>x.price_kind==='تقديري').map(x=>Number(x.price_per_sqm));
+ let html='<div class="notice"><b>تنبيهات تحليل طبيعة السعر:</b><ul>';
+ if(newRecord.price_kind==='بيع فعلي موثق')html+='<li>سُجل السعر على أنه بيع فعلي موثق؛ يجب مراجعة مستند إثبات البيع ومصدره قبل اعتماده.</li>';
+ if(newRecord.price_kind==='إعلان')html+='<li>تنبيه: هذا سعر عرض وليس سعر بيع محققًا، فلا تخلطه مع صفقات البيع الفعلية.</li>';
+ if(newRecord.price_kind==='تقديري')html+='<li>تنبيه: هذا سعر تقديري وليس صفقة بيع فعلية ولا إعلانًا.</li>';
+ if(!newRecord.source||!newRecord.date)html+='<li>بيانات المصدر أو التاريخ ناقصة؛ أضفها لرفع موثوقية المقارنة.</li>';
+ const threshold=Math.max(1,Number(val('m_alert_threshold'))||20)/100;const peer=sales.length?median(sales):null;
+ if(peer!==null&&peer>0){const delta=(newRecord.price_per_sqm-peer)/peer;if(Math.abs(delta)>threshold)html+=`<li><b>تنبيه اختلاف:</b> سعر المتر يختلف بنسبة ${Math.abs(delta*100).toFixed(1)}% عن وسيط أسعار البيع الفعلي (${Math.round(peer).toLocaleString('ar-EG')} جنيه/م²) المسجلة في المنطقة والنوع نفسيهما. راجع البيانات والمقارنة.</li>`;else html+='<li>سعر المتر يقع داخل نطاق التنبيه المحدد مقارنة بوسيط صفقات البيع المسجلة.</li>';}
+ else html+='<li>لا توجد صفقات بيع فعلية كافية في المجموعة نفسها للمقارنة؛ لا تستنتج سعرًا مرجعيًا من الإعلانات وحدها.</li>';
+ html+=`</ul><p>السجلات المقارنة: بيع فعلي ${sales.length} | إعلانات ${ads.length} | تقديري ${estimates.length}. حد التنبيه الحالي ${Math.round(threshold*100)}% وهو حد فرز أولي قابل للضبط وليس معيارًا رسميًا.</p></div>`;$('marketAlerts').innerHTML=html;
+}
+
+async function buildAreaProfileLocally(city,area){
+ const names=['properties','market','services','risks','changes','urban','needs','projects'];const data=await Promise.all(names.map(getRows));const obj=Object.fromEntries(names.map((n,i)=>[n,data[i].filter(x=>matchLoc(x,city,area))]));
+ const countTypes=(rows,key)=>rows.reduce((a,x)=>{const k=x[key]||'غير محدد';a[k]=(a[k]||0)+1;return a;},{});
+ const propTypes=countTypes(obj.properties,'property_type'),serviceTypes=countTypes(obj.services,'type'),riskTypes=countTypes(obj.risks,'type');
+ const infra=obj.services.reduce((a,x)=>{a.total++;if(['جيدة','متوسطة'].includes(x.status))a.usable++;else a.needsReview++;return a;},{total:0,usable:0,needsReview:0});
+ const geocoded=[...obj.properties,...obj.services,...obj.risks,...obj.changes].filter(x=>validCoords(x.latitude,x.longitude)).length;
+ const marketByKind=countTypes(obj.market,'price_kind');const prices=obj.market.filter(x=>Number(x.price_per_sqm)>0).map(x=>Number(x.price_per_sqm));
+ return {city,area,properties:obj.properties.length,propertyTypes:propTypes,marketRecords:obj.market.length,marketKinds:marketByKind,medianRecordedPricePerM2:median(prices),services:obj.services.length,serviceTypes,infraStatus:infra,risks:obj.risks.length,riskTypes,urbanChanges:obj.changes.length,urbanMeasurements:obj.urban.length,needs:obj.needs.length,projects:obj.projects.length,geocodedRecords:geocoded,notes:'يعكس هذا الملخص السجلات المسجلة في قاعدة VALMAP فقط؛ غياب سجل لا يثبت غياب الخدمة على أرض الواقع.'};
+}
+
+async function assessInfrastructure(){
+ try{const city=val('infra_city'),area=val('infra_area');const rows=(await getRows('services')).filter(x=>matchLoc(x,city,area));if(!rows.length){$('infraAssessment').innerHTML='<div class="warn">لا توجد خدمات مسجلة لهذه المنطقة. أدخل بيانات المرافق ومصادرها وإحداثياتها أولًا.</div>';return;}
+ const groups={};rows.forEach(x=>{const k=x.type||'غير محدد';(groups[k]??=[]).push(x)});const out=Object.entries(groups).map(([k,a])=>{const good=a.filter(x=>x.status==='جيدة').length,mid=a.filter(x=>x.status==='متوسطة').length,bad=a.filter(x=>['ضعيفة','متوقفة'].includes(x.status)).length;let rec=bad?'أولوية مراجعة وصيانة/رفع كفاءة':mid?'متابعة وتحسين مستوى الخدمة':'متابعة دورية والتحقق من السعة والتغطية';return `<tr><td>${esc(k)}</td><td>${a.length}</td><td>${good}</td><td>${mid}</td><td>${bad}</td><td>${rec}</td></tr>`}).join('');
+ const bad=rows.filter(x=>['ضعيفة','متوقفة'].includes(x.status)).length,unknown=rows.filter(x=>!validCoords(x.latitude,x.longitude)||!x.source).length;let overall=bad?'توجد مرافق مسجلة بحالة ضعيفة أو متوقفة وتحتاج مراجعة ذات أولوية.':'لا تظهر السجلات المسجلة مرافق ضعيفة أو متوقفة؛ يلزم التحقق من التغطية والسعة ميدانيًا.';
+ $('infraAssessment').innerHTML=`<div class="${bad?'warn':'good'}">${overall}<br>إجمالي المرافق المسجلة: ${rows.length} — مرافق ضعيفة/متوقفة: ${bad} — سجلات ينقصها موقع أو مصدر: ${unknown}</div><table><tr><th>نوع الخدمة</th><th>عدد السجلات</th><th>جيدة</th><th>متوسطة</th><th>ضعيفة/متوقفة</th><th>الإجراء المقترح</th></tr>${out}</table><p>لا يمكن الحكم على كفاية مدرسة أو مستشفى بعدد السجلات وحده؛ يلزم إدخال السكان والسعة والطاقة الاستيعابية ونطاق التغطية ومعيار الخدمة الرسمي.</p>`;
+ }catch(e){$('infraAssessment').innerHTML='<div class="warn">'+esc(e.message)+'</div>'}}
+
+async function reviewGovRequest(){
+ try{const rows=await getRows('service_requests'),id=val('review_request_id');if(!id)throw Error('أدخل رقم الطلب.');const r=rows.find(x=>String(x.id)===id||String(x.id).startsWith(id)||String(x.id).includes(id));if(!r)throw Error('لم يتم العثور على الطلب بهذا الرقم.');const missing=[];if(!r.applicant_name)missing.push('اسم مقدم الطلب');if(!r.city)missing.push('المدينة');if(!r.area)missing.push('المنطقة');if(!r.details)missing.push('تفاصيل الطلب');if(!r.property_ref&&String(r.service_type||'').includes('عقار'))missing.push('رقم/مرجع العقار');const flags=[];if(!r.attachments||!r.attachments.length)flags.push('لا توجد بيانات مرفقات مسجلة في الطلب.');if(r.service_type==='اعتراض على تقييم'&&!/سبب|اعتراض|تقييم/.test(r.details||''))flags.push('يرجى مراجعة وضوح سبب الاعتراض والمستندات المؤيدة.');
+ $('employeeReviewResult').innerHTML=`<div class="${missing.length||flags.length?'warn':'good'}"><b>ملخص الطلب:</b> ${esc(r.service_type)} — ${esc(r.city)} / ${esc(r.area)}<br><b>الحالة:</b> ${esc(r.status)}<br><b>نواقص الحقول:</b> ${missing.length?missing.map(esc).join('، '):'لا توجد نواقص ظاهرة في الحقول الأساسية.'}<br><b>تنبيهات المراجعة:</b> ${flags.length?flags.map(esc).join('، '):'لا توجد تنبيهات آلية إضافية.'}<br><b>الإجراء المقترح:</b> ${missing.length||flags.length?'طلب استكمال أو مراجعة المستندات ثم تحديث الحالة.':'مطابقة البيانات والمستندات مع السجلات الرسمية قبل اعتماد الإجراء.'}</div><p class="small">هذا فحص أولي لقواعد اكتمال البيانات، وليس قرارًا قانونيًا أو تحققًا أصليًا من صحة المستند.</p>`;
+ }catch(e){$('employeeReviewResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>'}}
+
+async function loadDashboardExpanded(){
+ try{const names=['properties','market','services','service_requests','complaints','changes'];const d=await Promise.all(names.map(getRows));const [p,m,s,r,c,ch]=d;const done=r.filter(x=>x.status==='مكتمل').length,under=r.filter(x=>x.status==='قيد المراجعة'||x.status==='جديد'||x.status==='يحتاج استكمال').length;const open=c.filter(x=>x.status!=='مغلقة').length;
+ $('dashboardExtra').innerHTML=[['إجمالي العقارات',p.length],['التقييمات المسجلة',p.filter(x=>x.estimated_value!=null).length],['طلبات المواطنين',r.length],['الطلبات المكتملة',done],['الطلبات قيد الإجراء',under],['الشكاوى المفتوحة',open],['المدارس والمستشفيات والطرق',s.filter(x=>/مدرسة|مستشفى|طريق/.test(x.type||'')).length],['التغيرات العمرانية المسجلة',ch.length]].map(x=>`<div class="card">${x[0]}<div class="metric">${x[1]}</div></div>`).join('');
+ }catch(e){$('dashboardExtra').textContent='تعذر تحميل بعض مؤشرات الإدارة: '+e.message}}
+
+async function refreshPage(id){
+ try{
+ if(id==='gov'){await loadGovRequests();await loadGovComplaints();await loadGovMetrics();}
+ if(id==='dashboard'){const names=['properties','changes','urban','services','risks','market','needs','projects'];const vals=await Promise.all(names.map(n=>getRows(n)));const arNames=['العقارات','التغيرات العمرانية المرصودة','قياسات التطور العمراني','الخدمات والمرافق','المخاطر المسجلة','سجلات السوق العقاري','الاحتياجات التنموية','المشروعات'];$('metrics').innerHTML=names.map((n,i)=>`<div class="card">${arNames[i]}<div class="metric">${vals[i].length}</div></div>`).join('');$('latest').innerHTML=table(vals[0].slice(0,8),[['unified_property_id','المعرّف الموحد'],['name','العقار'],['city','المدينة'],['area','المنطقة'],['estimated_value','القيمة التقديرية']]);await loadDashboardExpanded();const status=$('dashboardConnectionStatus');if(status)status.innerHTML='<div class="notice">حالة الاتصال: السجلات محفوظة في قاعدة البيانات المتصلة بالنظام.</div>';}
+ if(id==='properties')$('propertiesTable').innerHTML=table(await getRows('properties'),[['unified_property_id','المعرّف الموحد'],['name','العقار'],['city','المدينة'],['area','المنطقة'],['property_type','النوع'],['area_sqm','المساحة'],['estimated_value','القيمة التقديرية']]);
+ if(id==='market')$('marketTable').innerHTML=table(await getRows('market'),[['city','المدينة'],['area','المنطقة'],['property_type','النوع'],['price_per_sqm','سعر المتر'],['price_kind','طبيعة السعر'],['date','التاريخ'],['source','المصدر']]);
+ if(id==='services')$('servicesTable').innerHTML=table(await getRows('services'),[['name','الخدمة'],['city','المدينة'],['area','المنطقة'],['type','النوع'],['status','الحالة'],['source','المصدر']]);
+ if(id==='risks')$('risksTable').innerHTML=table(await getRows('risks'),[['city','المدينة'],['area','المنطقة'],['type','الخطر'],['level','الدرجة'],['date','التاريخ'],['source','المصدر']]);
+ if(id==='urban'){ $('changesTable').innerHTML='<h3>سجل التغيرات</h3>'+table(await getRows('changes'),[['city','المدينة'],['area','المنطقة'],['type','التغير'],['date','التاريخ'],['source','المصدر']]);$('urbanTable').innerHTML='<h3>سجل التطور العمراني</h3>'+table(await getRows('urban'),[['city','المدينة'],['area','المنطقة'],['growth_percent','نمو المساحة %'],['annual_growth_percent','النمو السنوي %'],['plan_status','المخطط']]);}
+ if(id==='development')$('needsProjectsTable').innerHTML='<h3>الاحتياجات</h3>'+table(await getRows('needs'),[['id','معرّف'],['city','المدينة'],['area','المنطقة'],['need_type','الاحتياج'],['priority','الأولوية'],['estimated_cost','التكلفة']])+'<h3>المشروعات</h3>'+table(await getRows('projects'),[['name','المشروع'],['city','المدينة'],['area','المنطقة'],['status','الحالة'],['progress','الإنجاز %'],['need_id','معرّف الاحتياج']]);
+ }catch(e){showToast('تعذر تحميل البيانات: '+e.message,'err')}
+}
+
+async function uploadSelectedFiles(inputId){
+  const files=[...($(inputId)?.files||[])];
+  const meta=files.map(f=>({name:f.name,size:f.size,type:f.type}));
+  for(const f of files){
+    try{
+      const fd=new FormData();fd.append('file',f);
+      const r=await fetch(API+'uploads',{method:'POST',headers:authHeaders(),body:fd});
+      if(r.ok){
+        const up=await r.json();
+        const item=meta.find(x=>x.name===f.name&&x.size===f.size);
+        if(item){item.file_id=up.file_id;item.status=up.status;}
+      }
+    }catch(_){}
+  }
+  return meta;
+}
+
+async function submitGovRequest(){
+ try{const attachments=await uploadSelectedFiles('g_attachments');const d={applicant_name:val('g_name'),contact:val('g_contact'),city:val('g_city'),area:val('g_area'),service_type:val('g_type'),property_ref:val('g_property'),details:val('g_details'),attachments,status:'جديد',channel:'بوابة المواطن'};
+ if(!d.applicant_name||!d.city||!d.area||!d.details)throw Error('أدخل الاسم والمدينة والمنطقة وتفاصيل الطلب.');
+ const r=await save('service_requests',d);$('govSubmitResult').innerHTML=`<div class="notice">تم تسجيل الطلب ${r.local_demo?'التجريبي محليًا':'على الخادم'}. رقم المتابعة: <b>${esc(r.id)}</b><br>الحالة: جديد — احتفظي برقم المتابعة لمراجعته مع الموظف.</div>`;await loadGovRequests();await loadGovMetrics();showToast('تم تسجيل الطلب بنجاح');
+ }catch(e){showToast(e.message,'warn')}}
+async function loadGovRequests(){try{const rows=await getRows('service_requests');if(!rows.length){$('govRequests').innerHTML='لا توجد طلبات مسجلة.';return;}
+ $('govRequests').innerHTML='<table><thead><tr><th>رقم الطلب</th><th>المواطن</th><th>الخدمة</th><th>النطاق</th><th>الحالة</th><th>مراجعة أولية</th><th>تحديث الحالة</th></tr></thead><tbody>'+rows.map(r=>`<tr><td>${esc(String(r.id).slice(0,12))}</td><td>${esc(r.applicant_name)}</td><td>${esc(r.service_type)}</td><td>${esc(r.city)} / ${esc(r.area)}</td><td>${esc(r.status)}</td><td>${(!r.applicant_name||!r.details||!r.area)?'يحتاج استكمال بيانات':'الحقول الأساسية مكتملة'}</td><td><select id="st_${r.id}"><option ${r.status==='جديد'?'selected':''}>جديد</option><option ${r.status==='قيد المراجعة'?'selected':''}>قيد المراجعة</option><option ${r.status==='يحتاج استكمال'?'selected':''}>يحتاج استكمال</option><option ${r.status==='مكتمل'?'selected':''}>مكتمل</option><option ${r.status==='مرفوض'?'selected':''}>مرفوض</option></select><button onclick="updateGovStatus('${r.id}')">حفظ</button></td></tr>`).join('')+'</tbody></table>';
+ }catch(e){$('govRequests').textContent='تعذر تحميل الطلبات: '+e.message}}
+async function updateGovStatus(id){try{await api('service_requests/'+id,{method:'PATCH',body:JSON.stringify({data:{status:$('st_'+id).value,status_updated_at:new Date().toISOString()}})});await loadGovRequests();await loadGovMetrics();showToast('تم تحديث حالة الطلب')}catch(e){showToast(e.message,'warn')}}
+async function submitGovComplaint(){try{const d={city:val('c_city'),area:val('c_area'),request_ref:val('c_request'),type:val('c_type'),details:val('c_details'),status:'مفتوحة'};if(!d.city||!d.area||!d.details)throw Error('أدخل المدينة والمنطقة ووصف الشكوى.');await save('complaints',d);$('c_details').value='';await loadGovComplaints();await loadGovMetrics();showToast('تم تسجيل الشكوى')}catch(e){showToast(e.message,'warn')}}
+async function loadGovComplaints(){try{const rows=await getRows('complaints');$('govComplaints').innerHTML=table(rows,[['type','نوع الشكوى'],['city','المدينة'],['area','المنطقة'],['request_ref','رقم الطلب'],['status','الحالة']])}catch(e){$('govComplaints').textContent=e.message}}
+async function loadGovMetrics(){try{const [r,c]=await Promise.all([getRows('service_requests'),getRows('complaints')]);const done=r.filter(x=>x.status==='مكتمل').length;const open=c.filter(x=>x.status!=='مغلقة').length;$('govMetrics').innerHTML=[['إجمالي الطلبات',r.length],['طلبات مكتملة',done],['طلبات قيد المعالجة',r.filter(x=>!['مكتمل','مرفوض'].includes(x.status)).length],['الشكاوى المفتوحة',open]].map(x=>`<div class="card">${x[0]}<div class="metric">${x[1]}</div></div>`).join('')}catch(e){$('govMetrics').textContent=e.message}}
+
+async function saveProperty(){
+ try{
+ const uid=val('p_uid')||makeUnifiedId();
+ $('p_uid').value=uid;
+ const d={unified_property_id:uid,name:val('p_name'),city:val('p_city'),area:val('p_area'),property_type:val('p_type'),area_sqm:num('p_size'),rooms:num('p_rooms'),bathrooms:num('p_baths'),age_years:num('p_age'),finishing_level:val('p_finish'),property_condition:val('p_condition'),floor:val('p_floor'),elevator:val('p_lift'),distance_sea_km:num('p_sea'),distance_main_road_km:num('p_road'),distance_school_km:num('p_school'),distance_hospital_km:num('p_hospital'),base_price_per_sqm:num('p_meter'),location_factor:num('p_location_factor')??1,infrastructure_factor:num('p_infra_factor')??1,urban_growth_factor:num('p_growth_factor')??1,latitude:num('p_lat'),longitude:num('p_lng'),water:val('p_water'),electricity:val('p_power'),sewer:val('p_sewer'),source:val('p_source'),source_type:val('p_source_type'),source_date:val('p_source_date'),source_issuer:val('p_source_issuer'),source_verification_status:val('p_source_status')};
+ const comps=val('p_comps')?val('p_comps').split(',').map(Number).filter(x=>x>0):[];
+ let warnings=[];
+ if(!d.source||!d.source_date||!d.source_issuer)warnings.push('بيانات المصدر أو التاريخ أو الجهة المصدرة غير مكتملة');
+ if(d.source_verification_status!=='تم التحقق من الجهة المختصة')warnings.push('المصدر لم يُتحقق منه رسميًا؛ التقييم استرشادي');
+ let result=null;
+ try{
+   result=await api('valuate',{method:'POST',body:JSON.stringify({data:d,comparable_prices:comps,use_type_factor:true,use_location:true,use_infrastructure:true,use_urban_growth:true})});
+ }catch(_){
+   const marketRows=await getRows('market');
+   result=computeLocalValuation(d,comps,marketRows);
+ }
+ d.estimated_value=result.estimated_value;d.valuation_range=result.valuation_range;d.input_completeness_score=result.input_completeness_score;
+ await save('properties',d);
+ $('valuationResult').innerHTML=`<div class="card"><h3>نتيجة التقييم (${esc(uid)})</h3><div class="metric">${Number(result.estimated_value||0).toLocaleString('ar-EG')} جنيه</div><p>النطاق: ${Number(result.valuation_range?.minimum||0).toLocaleString('ar-EG')} إلى ${Number(result.valuation_range?.maximum||0).toLocaleString('ar-EG')} جنيه</p><p>اكتمال المدخلات: ${result.input_completeness_score??0}%</p>${warnings.length?`<div class="warn">تنبيهات الجودة: ${warnings.map(esc).join(' — ')}</div>`:''}<pre>${esc(JSON.stringify(result,null,2))}</pre></div>`;
+ refreshPage('properties');
+ showToast(warnings.length?'تم حفظ التقييم مع تنبيهات استكمال المصدر':'تم حفظ التقييم والعقار بنجاح',warnings.length?'warn':'info');
+ }catch(e){showToast('خطأ في التقييم: '+e.message,'err')}
+}
+
+async function saveMarket(){try{let size=num('m_size'),price=num('m_price');if(!(size>0&&price>0))throw Error('أدخل المساحة والسعر الصحيحين');const d={city:val('m_city'),area:val('m_area'),property_type:val('m_type'),area_sqm:size,total_price:price,price_per_sqm:+(price/size).toFixed(2),price_kind:val('m_kind'),date:val('m_date'),source:val('m_source')};if(!d.source||!d.date)showToast('تنبيه: يفضل تسجيل المصدر والتاريخ لتوضيح موثوقية السعر','warn');else showToast('تم حفظ سعر السوق وتحليله');await save('market',d);await buildMarketAlert(d);refreshPage('market')}catch(e){showToast(e.message,'warn')}}
+async function saveChange(){try{await save('changes',{city:val('urban_city'),area:val('urban_area'),type:val('change_type'),date:val('c_date'),source:val('c_source'),source_type:val('c_source_type'),latitude:num('c_lat'),longitude:num('c_lng'),notes:val('c_notes')});refreshPage('urban');showToast('تم حفظ التغير العمراني')}catch(e){showToast(e.message,'warn')}}
+
+async function saveUrban(){
+  try{
+    const old=num('u_old'),now=num('u_new'),years=num('u_years');
+    if(!(old>0&&now>=0&&years>0))throw Error('تحقق من المساحات وعدد السنوات');
+    const growth=((now-old)/old)*100;
+    const annual=(Math.pow(now/old,1/years)-1)*100;
+    const popold=num('u_pop_old'),popnew=num('u_pop_new');
+    const popGrowth=(popold!==null&&popold>0&&popnew!==null)?+(((popnew-popold)/popold)*100).toFixed(2):null;
+    await save('urban',{city:val('u_city'),area:val('u_area'),old_area:old,current_area:now,years,year_from:val('u_y1'),year_to:val('u_y2'),growth_percent:+growth.toFixed(2),annual_growth_percent:+annual.toFixed(2),population_old:popold,population_current:popnew,population_growth_percent:popGrowth,plan_status:val('u_plan')});
+    $('urbanResult').innerHTML=`<p>زيادة المساحة: ${growth.toFixed(2)}% — النمو السنوي المركب (CAGR): ${annual.toFixed(2)}%${popGrowth!==null?` — نسبة النمو السكاني: ${popGrowth}%`:''}</p>`;
+    refreshPage('urban');
+    showToast('تم حساب وحفظ مؤشرات التطور العمراني');
+  }catch(e){showToast(e.message,'warn')}
+}
+
+async function saveService(){try{await save('services',{name:val('s_name'),city:val('s_city'),area:val('s_area'),type:val('s_type'),status:val('s_status'),capacity:val('s_capacity'),latitude:num('s_lat'),longitude:num('s_lng'),source:val('s_source'),notes:val('s_notes')});refreshPage('services');showToast('تم حفظ الخدمة / المرفق')}catch(e){showToast(e.message,'warn')}}
+async function saveRisk(){try{await save('risks',{city:val('r_city'),area:val('r_area'),type:val('r_type'),level:val('r_level'),date:val('r_date'),source:val('r_source'),latitude:num('r_lat'),longitude:num('r_lng'),notes:val('r_notes')});refreshPage('risks');showToast('تم حفظ سجل الخطر')}catch(e){showToast(e.message,'warn')}}
+async function saveNeed(){try{let r=await save('needs',{city:val('n_city'),area:val('n_area'),need_type:val('n_type'),priority:val('n_priority'),beneficiaries:num('n_beneficiaries'),estimated_cost:num('n_cost'),reason:val('n_reason')});showToast('تم حفظ الاحتياج — المعرّف: '+r.id);refreshPage('development')}catch(e){showToast(e.message,'warn')}}
+async function saveProject(){try{await save('projects',{name:val('j_name'),city:val('j_city'),area:val('j_area'),need_type:val('j_type'),need_id:val('j_need_id'),owner:val('j_owner'),start_date:val('j_start'),expected_end:val('j_end'),progress:num('j_progress'),status:val('j_status'),notes:val('j_notes')});refreshPage('development');showToast('تم حفظ المشروع التنموي')}catch(e){showToast(e.message,'warn')}}
+
+let leafletMap=null,markers=null;
+async function loadMapPoints(){
+ if(!window.L){$('mapview').innerHTML='تعذر تحميل مكتبة الخرائط؛ تحقق من الاتصال بالإنترنت.';return}
+ if(!leafletMap){leafletMap=L.map('mapview').setView([30.0444,31.2357],7);L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'© OpenStreetMap'}).addTo(leafletMap);markers=L.layerGroup().addTo(leafletMap)}
+ markers.clearLayers();let all=[];for(let t of ['properties','services','risks','changes','tax_inventory'])all.push(...(await getRows(t)).map(x=>({...x,kind:t})));
+ const bounds=[];
+ all.forEach(x=>{if(validCoords(x.latitude,x.longitude)){const lat=Number(x.latitude),lon=Number(x.longitude);bounds.push([lat,lon]);L.marker([lat,lon]).addTo(markers).bindPopup(`${esc(x.name||x.building_ref||x.type||x.kind)} — ${esc(x.city)} / ${esc(x.area)}<br><a target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${lat},${lon}">فتح على Google Maps</a>`)}});
+ if(bounds.length)leafletMap.fitBounds(bounds,{maxZoom:13,padding:[25,25]});
+ setTimeout(()=>leafletMap.invalidateSize(),150);
+}
+async function loadArea(){try{let city=val('map_city'),area=val('map_area');let d={};try{d=await api('area-profile?city='+encodeURIComponent(city)+'&area='+encodeURIComponent(area))}catch(e){d={summary:{},disclaimer:'تم عرض التجميع المباشر من السجلات المتاحة في المنظومة.'}}const local=await buildAreaProfileLocally(city,area);$('areaProfile').innerHTML='<h3>ملف المنطقة — '+esc(city||'كل المحافظات')+' / '+esc(area||'كل المناطق')+'</h3><div class="grid">'+[['العقارات',local.properties],['الخدمات',local.services],['المخاطر',local.risks],['التغيرات العمرانية',local.urbanChanges],['الاحتياجات',local.needs],['المشروعات',local.projects],['سجلات السوق',local.marketRecords],['السجلات ذات الإحداثيات',local.geocodedRecords]].map(x=>'<div class="card">'+x[0]+'<div class="metric">'+x[1]+'</div></div>').join('')+'</div><h4>تفاصيل المنطقة</h4><pre>'+esc(JSON.stringify(local,null,2))+'</pre><h4>ملخص الخادم</h4><pre>'+esc(JSON.stringify(d.summary||{},null,2))+'</pre><p>'+esc(d.disclaimer||local.notes)+'</p>';await loadMapPoints()}catch(e){$('areaProfile').innerHTML='<div class="warn">'+esc(e.message)+'</div>'}}
+
+function computeLocalDevelopmentAnalysis(city,area,needs,projects,services,risks){
+  const nRows=needs.filter(x=>matchLoc(x,city,area));
+  const pRows=projects.filter(x=>matchLoc(x,city,area));
+  const sRows=services.filter(x=>matchLoc(x,city,area));
+  const rRows=risks.filter(x=>matchLoc(x,city,area));
+  const prioMap={'عاجلة':90,'مرتفعة':70,'متوسطة':45,'منخفضة':25};
+  const ranked=nRows.map((n,idx)=>{
+    const pLabel=n.priority||'متوسطة';
+    const base=prioMap[pLabel]??45;
+    const nType=normStr(n.need_type);
+    const nId=String(n.id||'').trim();
+    const matched=pRows.filter(p=>(nId&&String(p.need_id||'').trim()===nId)||(nType&&(normStr(p.need_type).includes(nType)||normStr(p.name).includes(nType))));
+    const active=matched.filter(p=>!['مكتمل','متوقف'].includes(p.status));
+    const uncovered=active.length===0;
+    const score=Math.min(100,base+(uncovered?15:0)+Math.min(10,rRows.length*3));
+    return {
+      rank:idx+1,
+      need_id:n.id,
+      need_type:n.need_type||'احتياج غير محدد',
+      priority_label:score>=80?'أولوية قصوى / مراجعة عاجلة':(score>=55?'أولوية متابعة':'أولوية استرشادية'),
+      priority_recorded:pLabel,
+      beneficiaries:n.beneficiaries,
+      score,
+      matched_projects:matched,
+      uncovered_or_unverified:uncovered,
+      score_breakdown:[
+        {criterion:'الأولوية المسجلة',value:pLabel,weight:0.65},
+        {criterion:'غياب مشروع نشط مطابق',value:uncovered?'نعم':'لا',weight:0.20},
+        {criterion:'المخاطر المسجلة في النطاق',value:rRows.length,weight:0.15}
+      ]
+    };
+  }).sort((a,b)=>b.score-a.score).map((x,i)=>({...x,rank:i+1}));
+  return {
+    city,area,
+    needs_count:nRows.length,
+    projects_count:pRows.length,
+    services_count:sRows.length,
+    risks_count:rRows.length,
+    ranked_needs:ranked,
+    area_indicators:{
+      weak_or_stopped_services:sRows.filter(s=>['ضعيفة','متوقفة'].includes(s.status)).length,
+      critical_or_high_risks:rRows.filter(r=>['حرج','مرتفع'].includes(r.level)).length
+    },
+    limitations:[
+      'الترتيب استرشادي يعتمد على السجلات المدخلة ولا يُعد اعتمادًا للموازنة أو المشروعات.',
+      'غياب مشروع مسجل لا يعني بالضرورة عدم وجود خطة خارج المنظومة.'
+    ]
+  };
+}
+
+async function runDevelopmentAnalysis(){try{const city=val('da_city'),area=val('da_area');if(!city&&!area)throw Error('اختر المحافظة أو أدخل المنطقة للبحث والتحليل.');let d=null;try{d=await api('development-analysis?'+new URLSearchParams({city,area}));}catch(_){const [n,p,s,r]=await Promise.all(['needs','projects','services','risks'].map(getRows));d=computeLocalDevelopmentAnalysis(city,area,n,p,s,r);}const cards=[['الاحتياجات المسجلة',d.needs_count],['المشروعات المسجلة',d.projects_count],['الخدمات المسجلة',d.services_count],['المخاطر المسجلة',d.risks_count]];$('analysisSummary').innerHTML=cards.map(x=>`<div class="card">${x[0]}<div class="metric">${x[1]}</div></div>`).join('');if(!d.ranked_needs.length){$('analysisResults').innerHTML='<p>لا توجد احتياجات مسجلة لهذا النطاق. سجّل الاحتياجات أولًا من صفحة احتياجات التنمية والمشروعات.</p>';}else{$('analysisResults').innerHTML=d.ranked_needs.map(x=>`<div class="card"><h3>الترتيب ${x.rank}: ${esc(x.need_type||'احتياج غير محدد')} — ${esc(x.priority_label)}</h3><div class="metric">${x.score===null?'غير متاح':x.score+' / 100'}</div><p>الأولوية المسجلة: ${esc(x.priority_recorded||'غير محددة')} | المستفيدون: ${esc(x.beneficiaries??'غير مسجل')}</p><p>المشروعات المطابقة: ${x.matched_projects.length?x.matched_projects.map(p=>esc(p.name)+' ('+esc(p.status)+'، إنجاز '+esc(p.progress??'غير مسجل')+'%)').join('، '):'لا يوجد مشروع مطابق مسجل'}</p><p>${x.uncovered_or_unverified?'لا يوجد مشروع نشط مطابق مسجل؛ يلزم التحقق من الواقع.':'يوجد مشروع نشط مطابق مسجل؛ راجع نسبة الإنجاز والتغطية.'}</p><details><summary>تفاصيل احتساب الدرجة</summary><table><thead><tr><th>المعيار</th><th>القيمة</th><th>الوزن</th></tr></thead><tbody>${x.score_breakdown.map(b=>`<tr><td>${esc(b.criterion)}</td><td>${b.value}</td><td>${Math.round(b.weight*100)}%</td></tr>`).join('')}</tbody></table></details></div>`).join('');}$('analysisLimits').innerHTML='<ul>'+d.limitations.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul><p>مؤشرات المنطقة: '+esc(JSON.stringify(d.area_indicators))+'</p>';}catch(e){$('analysisResults').innerHTML='<div class="warn">'+esc(e.message)+'</div>'}}
+
+function openProblemFrom(section, cityId, areaId, category){
+  const city=$(cityId)?.value||'', area=$(areaId)?.value||'';
+  $('ps_city').value=city; $('ps_area').value=area;
+  const options=[...$('ps_category').options];
+  const match=options.find(o=>o.text.includes(category)||category.includes(o.text));
+  if(match) $('ps_category').value=match.value;
+  $('ps_description').value='';
+  showPage('problem');
+  $('ps_description').focus();
+}
+
+async function computeLocalProblemSolver(payload){
+  const [svcs,risks,changes,needs,props,market]=await Promise.all(['services','risks','changes','needs','properties','market'].map(getRows));
+  const fSvcs=svcs.filter(x=>matchLoc(x,payload.city,payload.area));
+  const fRisks=risks.filter(x=>matchLoc(x,payload.city,payload.area));
+  const fChanges=changes.filter(x=>matchLoc(x,payload.city,payload.area));
+  const fNeeds=needs.filter(x=>matchLoc(x,payload.city,payload.area));
+  const fProps=props.filter(x=>matchLoc(x,payload.city,payload.area));
+  const fMarket=market.filter(x=>matchLoc(x,payload.city,payload.area));
+  const urgent=(payload.severity==='عاجلة'||/شروخ|ماس|حريق|انهيار|تسرب خطير/.test(payload.issue_description));
+  const evidence=[];
+  if(fProps.length)evidence.push({source:'العقارات',detail:`يوجد ${fProps.length} سجل عقاري في النطاق.`});
+  if(fMarket.length)evidence.push({source:'السوق العقاري',detail:`يوجد ${fMarket.length} سجل سعر في النطاق.`});
+  if(fSvcs.length)evidence.push({source:'البنية التحتية والخدمات',detail:`يوجد ${fSvcs.length} مرفق مسجل في النطاق.`});
+  if(fRisks.length)evidence.push({source:'المخاطر البيئية',detail:`يوجد ${fRisks.length} خطر مسجل في النطاق.`});
+  if(fChanges.length)evidence.push({source:'التغيرات العمرانية',detail:`يوجد ${fChanges.length} تغير مرصود في النطاق.`});
+  if(fNeeds.length)evidence.push({source:'احتياجات التنمية',detail:`يوجد ${fNeeds.length} احتياج تنموي مسجل في النطاق.`});
+  return {
+    assessment:{
+      urgency:urgent?'عاجلة':payload.severity,
+      recommended_specialist:payload.issue_category.includes('إنشائ')?'مهندس إنشائي / لجنة معاينة فنية':'مختص فني / جهة الاختصاص',
+      note:`تحليل أولي لبلاغ (${payload.issue_category}) في ${payload.city} - ${payload.area}.`
+    },
+    recommendations:[
+      'توثيق الحالة بالمستندات والصور التاريخية ومصدر كل معلومة.',
+      'إجراء معاينة ميدانية للتحقق الفعلي قبل اتخاذ أي إجراء أو تقدير.'
+    ],
+    integrated_evidence:evidence,
+    evidence_note:'يعتمد التجميع على السجلات المتاحة في المنظومة فقط.',
+    next_steps:['مراجعة السجلات المرتبطة بالعقار أو المنطقة','تحديد جهة الاختصاص أو المعاينة'],
+    limitations:['النتائج استرشادية ولا تغني عن الفحص الهندسي أو القانوني المعتمد.']
+  };
+}
+
+async function solvePropertyProblem(){
+ try{
+  const payload={city:val('ps_city'),area:val('ps_area'),property_name:val('ps_name'),
+   property_type:val('ps_type'),issue_category:val('ps_category'),
+   issue_description:val('ps_description'),severity:val('ps_severity')};
+  if(!payload.city||!payload.area||!payload.issue_description.trim()) throw Error('أدخل المحافظة والمنطقة ووصف المشكلة');
+  $('problemResult').innerHTML='<div class="notice">جارٍ تحليل المشكلة وتجميع السجلات المرتبطة من وحدات المنظومة...</div>';
+  let d=null;
+  try{
+    d=await api('problem-solver',{method:'POST',body:JSON.stringify(payload)});
+  }catch(_){
+    d=await computeLocalProblemSolver(payload);
+  }
+  const evidence=d.integrated_evidence.length?d.integrated_evidence.map(x=>`<li><b>${esc(x.source)}:</b> ${esc(x.detail)}</li>`).join(''):'<li>لا توجد سجلات مرتبطة كافية.</li>';
+  $('problemResult').innerHTML=`
+   <div class="panel"><h3>التقييم الأولي للمشكلة</h3>
+    <div class="grid"><div class="card">مستوى الاستعجال<div class="metric">${esc(d.assessment.urgency)}</div></div>
+    <div class="card">المختص المقترح<div class="metric" style="font-size:17px">${esc(d.assessment.recommended_specialist)}</div></div></div>
+    <p>${esc(d.assessment.note)}</p></div>
+   <div class="panel"><h3>الحلول والإجراءات المقترحة</h3><ol>${d.recommendations.map(x=>`<li>${esc(x)}</li>`).join('')}</ol></div>
+   <div class="panel"><h3>تجميع نتائج خدمات VALMAP AI ذات الصلة</h3><ul>${evidence}</ul><p>${esc(d.evidence_note)}</p></div>
+   <div class="panel"><h3>خطوات المتابعة</h3><ol>${d.next_steps.map(x=>`<li>${esc(x)}</li>`).join('')}</ol></div>
+   <div class="notice"><b>حدود الاستخدام:</b><ul>${d.limitations.map(x=>`<li>${esc(x)}</li>`).join('')}</ul></div>`;
+ }catch(e){$('problemResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>'}
+}
+
+async function computeLocalSpatialAnalysis(city,area,lat,lon,radiusM){
+  const svcs=(await getRows('services')).filter(x=>matchLoc(x,city,area));
+  let withoutCoords=0;
+  const nearest=[];
+  for(const s of svcs){
+    if(validCoords(s.latitude,s.longitude)){
+      const distM=haversineKm(lat,lon,Number(s.latitude),Number(s.longitude))*1000;
+      if(distM<=radiusM){
+        nearest.push({name:s.name,type:s.type,status:s.status,distance_m:Math.round(distM*10)/10,source:s.source});
+      }
+    }else{
+      withoutCoords++;
+    }
+  }
+  nearest.sort((a,b)=>a.distance_m-b.distance_m);
+  return {
+    services_with_coordinates:nearest.length,
+    services_without_coordinates:withoutCoords,
+    nearest_services:nearest,
+    limitations:['المسافة محسوبة بخط مستقيم (Haversine) وليست مسار الطريق الفعلي.']
+  };
+}
+
+async function runSpatialAnalysis(){try{const city=val('sp_city'),area=val('sp_area'),lat=num('sp_lat'),lon=num('sp_lon'),radius=num('sp_radius')||3000;if(!validCoords(lat,lon))throw Error('أدخل خط العرض والطول الصحيحين للعقار أولًا.');let d=null;try{d=await api('spatial-analysis?'+new URLSearchParams({city,area,latitude:lat,longitude:lon,radius_m:radius}));}catch(_){d=await computeLocalSpatialAnalysis(city,area,lat,lon,radius);}
+$('spatialResult').innerHTML=`<p>عدد الخدمات داخل النطاق: <b>${d.services_with_coordinates}</b> — سجلات بلا إحداثيات: ${d.services_without_coordinates}</p><table><tr><th>الخدمة</th><th>النوع</th><th>الحالة</th><th>المسافة بالمتر</th><th>المصدر</th></tr>${d.nearest_services.map(x=>`<tr><td>${esc(x.name)}</td><td>${esc(x.type)}</td><td>${esc(x.status)}</td><td>${x.distance_m}</td><td>${esc(x.source||'غير مسجل')}</td></tr>`).join('')}</table><p>${d.limitations.map(esc).join('<br>')}</p>`}catch(e){$('spatialResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>'}}
+
+async function runDataQuality(){try{const q=new URLSearchParams();if(val('dq_city'))q.set('city',val('dq_city'));if(val('dq_area'))q.set('area',val('dq_area'));let d;try{d=await api('data-quality?'+q)}catch(e){d=null}if(!d){const names=['properties','market','services','risks','changes','urban','needs','projects','service_requests','complaints'];const rows=await Promise.all(names.map(getRows));const tables={};let total=0;names.forEach((n,i)=>{let a=rows[i].filter(x=>matchLoc(x,val('dq_city'),val('dq_area')));total+=a.length;const coords=a.filter(x=>validCoords(x.latitude,x.longitude)).length,src=a.filter(x=>x.source||x.source_type).length,date=a.filter(x=>x.date||x.source_date||x.created_at).length;tables[n]={records:a.length,coordinate_coverage_pct:a.length?+(coords/a.length*100).toFixed(1):0,source_coverage_pct:a.length?+(src/a.length*100).toFixed(1):0,date_coverage_pct:a.length?+(date/a.length*100).toFixed(1):0,issues:[...(!coords&&a.length?['لا توجد إحداثيات']:[]),...(src<a.length?['بعض السجلات بلا مصدر']:[]),...(date<a.length?['بعض السجلات بلا تاريخ']:[])]}});d={total_records:total,tables,recommendations:['استكمال الإحداثيات الجغرافية والتحقق منها.','تسجيل مصدر كل معلومة وتاريخها والجهة المصدرة.','مراجعة السجلات المتعارضة أو الناقصة قبل استخدامها في التقييم.']};}const entries=Object.entries(d.tables||{});$('qualityResult').innerHTML=`<div class="grid"><div class="card">إجمالي السجلات<div class="metric">${d.total_records??entries.reduce((a,x)=>a+(x[1].records||0),0)}</div></div><div class="card">عدد وحدات البيانات<div class="metric">${entries.length}</div></div></div><table><tr><th>الوحدة</th><th>عدد البيانات المسجلة</th><th>تغطية الإحداثيات / الموقع الجغرافي</th><th>تغطية المصدر المعروف</th><th>تغطية التاريخ</th><th>ملاحظات الجودة والمشكلات المكتشفة</th></tr>${entries.map(([k,v])=>`<tr><td>${esc(k)}</td><td>${v.records??0}</td><td>${v.coordinate_coverage_pct??0}%</td><td>${v.source_coverage_pct??0}%</td><td>${v.date_coverage_pct??0}%</td><td>${(v.issues||[]).map(esc).join('، ')||'لا توجد ملاحظات مسجلة'}</td></tr>`).join('')}</table><h4>توصيات التحسين</h4><ul>${(d.recommendations||[]).map(x=>`<li>${esc(x)}</li>`).join('')}</ul><div class="good"><b>قاعدة VALMAP:</b> بيانات جيدة ← تحليل أفضل ← نتائج أكثر موثوقية.</div>`}catch(e){$('qualityResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>'}}
+
+async function runMarketModel(){
+  try{
+    const city=val('ml_city'),area=val('ml_area');
+    let d=null;
+    try{d=await api('market-model',{method:'POST',body:JSON.stringify({city,area})});}
+    catch(_){
+      const rows=(await getRows('market')).filter(x=>matchLoc(x,city,area)&&Number(x.price_per_sqm)>0);
+      if(rows.length<20){
+        d={status:'insufficient_data',records_found:rows.length,minimum_required:20,message:`عدد سجلات المقارنة الصالحة (${rows.length}) أقل من الحد الأدنى المطلوب لتجربة النموذج (20 سجلًا).`};
+      }else{
+        const rates=rows.map(x=>Number(x.price_per_sqm));
+        d={status:'ready',records_used:rows.length,median_price_per_sqm:median(rates),mean_price_per_sqm:+(rates.reduce((a,b)=>a+b,0)/rows.length).toFixed(2),min_price_per_sqm:Math.min(...rates),max_price_per_sqm:Math.max(...rates)};
+      }
+    }
+    $('mlResult').innerHTML=`<pre>${esc(JSON.stringify(d,null,2))}</pre>`;
+  }catch(e){$('mlResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>'}
+}
+
+async function inspectPropertyImage(){
+  try{
+    const f=$('propertyImage').files[0];
+    if(!f)throw Error('اختر صورة أولًا');
+    const fd=new FormData();fd.append('file',f);
+    try{
+      const r=await fetch(API+'image-quality',{method:'POST',headers:authHeaders(),body:fd});
+      if(!r.ok)throw Error(await r.text());
+      const d=await r.json();
+      $('imageResult').innerHTML=`<pre>${esc(JSON.stringify(d,null,2))}</pre>`;
+    }catch(_){
+      const img=new Image();
+      const url=URL.createObjectURL(f);
+      await new Promise((res,rej)=>{img.onload=res;img.onerror=rej;img.src=url;});
+      URL.revokeObjectURL(url);
+      $('imageResult').innerHTML=`<pre>${esc(JSON.stringify({filename:f.name,width:img.naturalWidth,height:img.naturalHeight,size_kb:Math.round(f.size/1024),disclaimer:'فحص أبعاد وحجم الصورة محليًا؛ لا يشخّص الشروخ أو السلامة الإنشائية.'},null,2))}</pre>`;
+    }
+  }catch(e){$('imageResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>'}
+}
+
+async function compareSatelliteImages(){
+  try{
+    const b=$('satBefore').files[0],a=$('satAfter').files[0];
+    if(!b||!a)throw Error('اختر المرئيتين');
+    const fd=new FormData();fd.append('before',b);fd.append('after',a);fd.append('threshold',val('satThreshold')||'0.12');
+    try{
+      const r=await fetch(API+'satellite-change',{method:'POST',headers:authHeaders(),body:fd});
+      if(!r.ok)throw Error(await r.text());
+      const d=await r.json();
+      $('satResult').innerHTML=`<pre>${esc(JSON.stringify(d,null,2))}</pre>`;
+    }catch(_){
+      $('satResult').innerHTML=`<pre>${esc(JSON.stringify({status:'local_preview',before_file:b.name,after_file:a.name,threshold:Number(val('satThreshold')||0.12),note:'يلزم اتصال بالخادم ومكتبة Rasterio لمقارنة ملفات GeoTIFF المرجعية.'},null,2))}</pre>`;
+    }
+  }catch(e){$('satResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>'}
+}
+
+async function askConfiguredAI(){
+  try{
+    const q=val('llmQuestion');if(!q)throw Error('اكتب السؤال أولًا.');
+    const city=val('sp_city')||val('a_city'),area=val('sp_area')||val('a_area');
+    try{
+      const d=await api('ai-advice',{method:'POST',body:JSON.stringify({question:q,city,area})});
+      $('llmResult').innerHTML=`<div class="notice">${esc(d.message||'')}</div>${d.answer?'<pre>'+esc(d.answer)+'</pre>':''}`;
+    }catch(_){
+      const prof=await buildAreaProfileLocally(city,area);
+      $('llmResult').innerHTML=`<div class="notice">ملخص محلي مباشر من السجلات المتاحة للنطاق (${esc(city||'الكل')} / ${esc(area||'الكل')}):</div><pre>${esc(JSON.stringify(prof,null,2))}</pre>`;
+    }
+  }catch(e){$('llmResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>'}
+}
+
+async function askAssistant(){
+  try{
+    let q=val('a_q'),city=val('a_city'),area=val('a_area');
+    try{
+      let d=await api('assistant?q='+encodeURIComponent(q)+'&city='+encodeURIComponent(city)+'&area='+encodeURIComponent(area));
+      $('answer').innerHTML='<pre>'+esc(d.answer)+'</pre>';
+    }catch(_){
+      const p=await buildAreaProfileLocally(city,area);
+      $('answer').innerHTML='<pre>'+esc(`ملخص السجلات (${city||'الكل'} / ${area||'الكل'}): العقارات=${p.properties}، الخدمات=${p.services}، المخاطر=${p.risks}، التغيرات=${p.urbanChanges}، الاحتياجات=${p.needs}، المشروعات=${p.projects}\nالسؤال: ${q||'لم يُدخل سؤال محدد'}\n${p.notes}`)+'</pre>';
+    }
+  }catch(e){$('answer').innerHTML='<div class="warn">'+esc(e.message)+'</div>'}
+}
+
+async function loadModuleTable(endpoint,target,cols){try{const rows=await getModuleRows(endpoint);$(target).innerHTML=table(rows,cols)+(rows.some(x=>String(x.id||'').startsWith('LOCAL-'))?'<p class="small">بعض السجلات محفوظة محليًا في هذا المتصفح للتجربة، وليست في قاعدة بيانات مركزية.</p>':'')}catch(e){$(target).innerHTML='<div class="warn">تعذر تحميل السجلات: '+esc(e.message)+'</div>'}}
+async function saveSurveyRecord(){try{const uid=val('sv_uid')||makeUnifiedId();$('sv_uid').value=uid;$('link_uid').value=uid;const d={unified_property_id:uid,building_ref:val('sv_building_ref'),unit_ref:val('sv_unit_ref'),city:val('sv_city'),area:val('sv_area'),address:val('sv_address'),property_type:val('sv_type'),unit_kind:val('sv_unit_kind'),area_sqm:num('sv_area_sqm'),floors:num('sv_floors'),construction_year:num('sv_year'),property_use:val('sv_use'),occupancy:val('sv_occupancy'),party_name:val('sv_party'),party_role:val('sv_party_role'),party_document_ref:val('sv_doc_ref'),source_type:val('sv_source'),survey_date:val('sv_date'),review_status:val('sv_status'),latitude:num('sv_lat'),longitude:num('sv_lon'),notes:val('sv_notes')};if(!d.building_ref||!d.city||!d.area||!(d.area_sqm>0))throw Error('أدخل مرجع العقار والمدينة والمنطقة ومساحة صحيحة.');const r=await saveModule('tax_inventory',d);$('surveyResult').innerHTML=r.local_demo?'<div class="warn">حُفظ سجل الحصر محليًا للتجربة فقط، ولم يصل إلى الخادم. معرّف العقار: '+esc(uid)+' — خطأ الخادم: '+esc(r.server_error)+'</div>':'<div class="good">تم حفظ سجل الحصر على الخادم. معرّف العقار الموحد: '+esc(uid)+' — رقم السجل: '+esc(r.id??'')+'</div>';loadModuleTable('tax_inventory','surveyTable',[['id','المعرف'],['unified_property_id','المعرّف الموحد'],['building_ref','العقار'],['unit_ref','الوحدة'],['city','المدينة'],['area','المنطقة'],['property_use','الاستخدام'],['review_status','الحالة']]);showToast('تم حفظ سجل الحصر ('+uid+')')}catch(e){$('surveyResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>';showToast(e.message,'warn')}}
+async function saveFieldVisit(){try{const d={committee_code:val('fd_code'),city:val('fd_city'),area:val('fd_area'),scope:val('fd_scope'),committee_head:val('fd_head'),members:val('fd_members'),assignment_date:val('fd_assign_date'),visit_date:val('fd_visit_date'),property_ref:val('fd_property_ref'),status:val('fd_status'),notes:val('fd_notes')};if(!d.committee_code||!d.city||!d.area)throw Error('أدخل رقم اللجنة والمدينة والمنطقة.');const r=await saveModule('field_committees',d);$('fieldResult').innerHTML=r.local_demo?'<div class="warn">حُفظت المهمة محليًا للتجربة فقط، ولم تصل إلى الخادم.</div>':'<div class="good">تم حفظ المهمة على الخادم. '+esc(r.id??'')+'</div>';loadModuleTable('field_committees','fieldTable',[['id','المعرف'],['committee_code','رقم اللجنة'],['city','المدينة'],['area','المنطقة'],['scope','النطاق'],['visit_date','تاريخ المعاينة'],['status','الحالة']]);showToast('تم حفظ مهمة المعاينة')}catch(e){$('fieldResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>';showToast(e.message,'warn')}}
+async function saveTaxAssessment(){try{const d={property_ref:val('tx_property_ref'),city:val('tx_city'),area:val('tx_area'),property_use:val('tx_use'),area_sqm:num('tx_area_sqm'),annual_gross_rent:num('tx_gross_rent'),assessment_basis:val('tx_basis'),rule_reference:val('tx_rule_ref'),period:val('tx_period'),source:val('tx_source'),prepared_by:val('tx_prepared_by'),status:val('tx_status'),reason:val('tx_reason')};if(!d.property_ref||!d.city||!(d.annual_gross_rent>=0)||!d.period)throw Error('أدخل مرجع العقار والمدينة والقيمة الإيجارية والفترة.');if(d.assessment_basis.includes('غير محدد'))throw Error('لا تحفظ تقديرًا غير محدد الأساس باعتباره تقديرًا قابلًا للاعتماد.');const r=await saveModule('tax_assessments',d);$('taxResult').innerHTML=r.local_demo?'<div class="warn">حُفظت بيانات التقدير محليًا للتجربة فقط، ولم تُرسل للمراجعة الرسمية.</div>':'<div class="good">تم حفظ بيانات التقدير على الخادم للمراجعة. '+esc(r.id??'')+'</div>';loadModuleTable('tax_assessments','taxTable',[['id','المعرف'],['property_ref','مرجع العقار'],['city','المدينة'],['property_use','الاستخدام'],['annual_gross_rent','القيمة الإيجارية السنوية'],['period','الفترة'],['status','الحالة']]);showToast('تم حفظ ملف التقدير الإيجاري')}catch(e){$('taxResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>';showToast(e.message,'warn')}}
+async function saveTaxAccount(){try{const d={tax_file_no:val('ac_file_no'),property_ref:val('ac_property_ref'),city:val('ac_city'),area:val('ac_area'),period:val('ac_period'),approved_rental_value:num('ac_rent'),tax_due:num('ac_tax_due'),exemption_status:val('ac_exemption'),payment_status:val('ac_payment'),source_reference:val('ac_source_ref'),notes:val('ac_notes')};if(!d.tax_file_no||!d.property_ref||!d.period)throw Error('أدخل رقم الملف الضريبي ومرجع العقار والفترة.');const r=await saveModule('tax_accounts',d);$('accountResult').innerHTML=r.local_demo?'<div class="warn">حُفظ التحديث محليًا للتجربة فقط، ولم يصل إلى قاعدة البيانات المركزية.</div>':'<div class="good">تم حفظ تحديث الملف على الخادم. '+esc(r.id??'')+'</div>';loadModuleTable('tax_accounts','accountsTable',[['id','المعرف'],['tax_file_no','رقم الملف'],['property_ref','العقار'],['period','الفترة'],['tax_due','الضريبة المسجلة'],['payment_status','السداد'],['exemption_status','الإعفاء']]);showToast('تم حفظ حالة الملف الضريبي')}catch(e){$('accountResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>';showToast(e.message,'warn')}}
+async function saveAppeal(){try{const d={appeal_code:val('ap_code'),tax_file_no:val('ap_tax_file'),property_ref:val('ap_property_ref'),applicant:val('ap_applicant'),appeal_type:val('ap_type'),received_date:val('ap_received'),referred_date:val('ap_referred'),committee:val('ap_committee'),status:val('ap_status'),reason:val('ap_reason'),decision:val('ap_decision')};if(!d.tax_file_no||!d.property_ref||!d.reason)throw Error('أدخل رقم الملف ومرجع العقار وأسباب الاعتراض.');const r=await saveModule('appeals',d);$('appealResult').innerHTML=r.local_demo?'<div class="warn">حُفظ الاعتراض محليًا للتجربة فقط، ولا يعد تقديمًا رسميًا.</div>':'<div class="good">تم حفظ الاعتراض على الخادم. '+esc(r.id??'')+'</div>';loadModuleTable('appeals','appealsTable',[['id','المعرف'],['appeal_code','رقم الاعتراض'],['tax_file_no','الملف الضريبي'],['appeal_type','النوع'],['received_date','تاريخ الاستلام'],['status','الحالة']]);showToast('تم حفظ الاعتراض')}catch(e){$('appealResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>';showToast(e.message,'warn')}}
+async function runTaxAudit(){try{const [inventory,assessments,accounts,appeals]=await Promise.all(['tax_inventory','tax_assessments','tax_accounts','appeals'].map(getModuleRows));const flags=[];for(const x of inventory){if(!x.source_type||!x.survey_date)flags.push({entity_ref:x.unit_ref||x.building_ref,flag_type:'نقص مصدر أو تاريخ الحصر',severity:'متوسطة',review_status:'تحتاج مراجعة'});if(!(Number(x.area_sqm)>0))flags.push({entity_ref:x.unit_ref||x.building_ref,flag_type:'مساحة غير صحيحة أو غير مسجلة',severity:'مرتفعة',review_status:'تحتاج مراجعة'})}for(const x of assessments){if(!x.rule_reference||!x.source)flags.push({entity_ref:x.property_ref,flag_type:'التقدير بلا مرجع قاعدة أو مصدر مكتمل',severity:'مرتفعة',review_status:'تحتاج مراجعة'});if(x.status==='معتمد من صاحب الاختصاص'&&!x.reason)flags.push({entity_ref:x.property_ref,flag_type:'تقدير معتمد دون مبررات مسجلة',severity:'مرتفعة',review_status:'تحتاج مراجعة'})}for(const x of accounts){if(x.tax_due===null||x.tax_due===undefined||x.payment_status==='غير متاح / غير مربوط')flags.push({entity_ref:x.property_ref,flag_type:'بيانات ربط أو سداد غير مكتملة',severity:'منخفضة',review_status:'تحتاج استكمال'})}for(const x of appeals){if(!x.status||!x.received_date)flags.push({entity_ref:x.property_ref,flag_type:'بيانات متابعة الاعتراض غير مكتملة',severity:'متوسطة',review_status:'تحتاج مراجعة'})}const body=flags.map(x=>`<tr><td>${esc(x.entity_ref)}</td><td>${esc(x.flag_type)}</td><td>${esc(x.severity)}</td><td>${esc(x.review_status)}</td></tr>`).join('');$('auditResult').innerHTML=`<div class="notice">عدد التنبيهات الأولية: <b>${flags.length}</b>. فُحصت سجلات الحصر: ${inventory.length}، التقديرات: ${assessments.length}، الملفات: ${accounts.length}، الاعتراضات: ${appeals.length}.</div><table><tr><th>مرجع السجل</th><th>سبب التنبيه</th><th>الأولوية</th><th>الإجراء</th></tr>${body||'<tr><td colspan="4">لا توجد تنبيهات ضمن القواعد الأولية الحالية.</td></tr>'}</table><p class="small">هذه قواعد اكتمال أولية على السجلات المتاحة فقط؛ لا تثبت مخالفة ولا تغني عن الفحص البشري.</p>`;try{for(const f of flags)await saveModule('audit_flags',f)}catch(e){$('auditResult').innerHTML+='<div class="warn">تعذر حفظ سجل التنبيهات على الخادم؛ عُرضت النتائج داخل الصفحة فقط.</div>'}showToast('اكتمل فحص التدقيق الأولي')}catch(e){$('auditResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>'}}
+
+async function savePropertyLink(){try{const d={unified_property_id:val('link_uid'),building_ref:val('link_building'),unit_ref:val('link_unit'),tax_file_no:val('link_taxfile'),survey_reference:val('link_survey_ref'),match_status:val('link_status')};if(!d.unified_property_id||!d.building_ref)throw Error('أدخل معرّف العقار الموحد ورقم العقار الرئيسي.');const r=await saveModule('property_links',d);$('propertyLinkResult').innerHTML=r.local_demo?'<div class="warn">حُفظ الربط محليًا للتجربة فقط، ولم يصل إلى قاعدة البيانات المركزية.</div>':'<div class="good">تم حفظ الربط على الخادم.</div>';showToast('تم حفظ ربط الملف الموحد')}catch(e){$('propertyLinkResult').textContent=e.message;showToast(e.message,'warn')}}
+
+async function previewTaxEngine(){
+  try{
+    const d={unified_property_id:val('te_uid'),market_value_reference:num('te_market_value'),annual_gross_rent:num('te_gross_rent'),unit_type:val('te_unit_type'),maintenance_value:num('te_maintenance'),maintenance_mode:val('te_maintenance_mode'),exemption_limit:num('te_exemption_limit'),tax_rate:num('te_tax_rate'),incentives:val('te_incentives'),rule_reference:val('te_rule_reference'),effective_from:val('te_effective_from'),effective_to:val('te_effective_to'),rule_status:val('te_rule_status'),notes:val('te_notes')};
+    if(!d.unified_property_id||!(d.annual_gross_rent>=0)||!d.rule_reference||!d.effective_from)throw Error('أدخل معرّف العقار والقيمة الإيجارية ومرجع القاعدة وتاريخ سريانها.');
+    if(d.rule_status!=='معتمدة من المختص')throw Error('لا يمكن طلب حساب وفق قاعدة غير معتمدة من المختص.');
+    try{
+      const r=await api('tax-engine/preview',{method:'POST',body:JSON.stringify({data:d})});
+      $('taxEngineResult').innerHTML='<div class="good">استجابة المحرك: نتيجة أولية للمراجعة فقط</div><pre>'+esc(JSON.stringify(r,null,2))+'</pre>';
+    }catch(_){
+      const gross=Number(d.annual_gross_rent)||0;
+      const maint=(d.maintenance_value!==null&&d.maintenance_value>=0)?(d.maintenance_mode==='percent'?gross*(d.maintenance_value/100):d.maintenance_value):0;
+      const netRent=Math.max(0,gross-maint);
+      const exLimit=(d.exemption_limit!==null&&d.exemption_limit>=0)?d.exemption_limit:0;
+      const taxableBase=Math.max(0,netRent-exLimit);
+      const rate=(d.tax_rate!==null&&d.tax_rate>=0)?d.tax_rate:0;
+      const previewTax=+(taxableBase*(rate/100)).toFixed(2);
+      const localPreview={mode:'local_rule_preview_only',rule_reference:d.rule_reference,effective_from:d.effective_from,annual_gross_rent:gross,maintenance_deducted:+maint.toFixed(2),net_rental_value:+netRent.toFixed(2),exemption_limit:exLimit,taxable_base:+taxableBase.toFixed(2),tax_rate_percent:rate,preview_tax_amount:previewTax,disclaimer:'معاينة حسابية وفق القيم المدخلة فقط؛ لا تُعد ربطًا نهائيًا أو قرارًا ضريبيًا ملزمًا.'};
+      $('taxEngineResult').innerHTML='<div class="notice">معاينة محلية وفق القيم والقاعدة المدخلة (بدون اعتماد رسمي):</div><pre>'+esc(JSON.stringify(localPreview,null,2))+'</pre>';
+    }
+    showToast('تم إعداد معاينة الحساب الضريبي');
+  }catch(e){$('taxEngineResult').innerHTML='<div class="warn">لم يتم حساب الضريبة. '+esc(e.message)+'</div>';showToast(e.message,'warn')}
+}
+
+async function saveDeclaration(){try{const d={unified_property_id:val('dec_uid'),tax_file_no:val('dec_file'),declaration_type:val('dec_type'),period:val('dec_period'),submitted_date:val('dec_date'),status:val('dec_status'),notes:val('dec_notes')};if(!d.unified_property_id||!d.tax_file_no||!d.period)throw Error('أدخل معرّف العقار ورقم الملف والفترة.');const r=await saveModule('tax_declarations',d);$('declarationResult').innerHTML=r.local_demo?'<div class="warn">حُفظ الإقرار محليًا للتجربة فقط.</div>':'<div class="good">تم حفظ الإقرار على الخادم.</div>';loadModuleTable('tax_declarations','declarationsTable',[['id','المعرف'],['unified_property_id','العقار الموحد'],['tax_file_no','الملف'],['period','الفترة'],['status','الحالة']]);showToast('تم حفظ الإقرار')}catch(e){$('declarationResult').textContent=e.message;showToast(e.message,'warn')}}
+async function saveExemptionRequest(){try{const d={unified_property_id:val('ex_uid'),tax_file_no:val('ex_file'),request_type:val('ex_type'),legal_reference:val('ex_reference'),request_date:val('ex_date'),status:val('ex_status'),notes:val('ex_notes')};if(!d.unified_property_id||!d.tax_file_no||!d.legal_reference)throw Error('أدخل معرّف العقار ورقم الملف والمرجع القانوني أو المستندي.');const r=await saveModule('exemption_requests',d);$('exemptionResult').innerHTML=r.local_demo?'<div class="warn">حُفظ الطلب محليًا للتجربة فقط.</div>':'<div class="good">تم حفظ الطلب على الخادم.</div>';loadModuleTable('exemption_requests','exemptionsTable',[['id','المعرف'],['unified_property_id','العقار الموحد'],['request_type','نوع الطلب'],['request_date','التاريخ'],['status','الحالة']]);showToast('تم تسجيل طلب الإعفاء / الحافز')}catch(e){$('exemptionResult').textContent=e.message;showToast(e.message,'warn')}}
+async function savePaymentRecord(){try{const d={tax_file_no:val('pay_file'),unified_property_id:val('pay_uid'),period:val('pay_period'),amount:num('pay_amount'),receipt_reference:val('pay_receipt'),payment_date:val('pay_date'),reconciliation_status:val('pay_status')};if(!d.tax_file_no||!d.receipt_reference||!(d.amount>=0))throw Error('أدخل رقم الملف ومرجع الإيصال والمبلغ.');const r=await saveModule('payment_references',d);$('paymentResult').innerHTML=r.local_demo?'<div class="warn">حُفظ مرجع السداد محليًا فقط، ولم يتم إثبات السداد رسميًا.</div>':'<div class="good">تم إرسال مرجع السداد إلى الخادم للمطابقة، ولم يعتبر مسددًا إلا بعد تحقق المصدر الرسمي.</div>';loadModuleTable('payment_references','paymentsTable',[['id','المعرف'],['tax_file_no','الملف'],['period','الفترة'],['amount','المبلغ'],['receipt_reference','مرجع الإيصال'],['reconciliation_status','المطابقة']]);showToast('تم تسجيل مرجع السداد')}catch(e){$('paymentResult').textContent=e.message;showToast(e.message,'warn')}}
+async function saveTaxNotice(){try{const d={unified_property_id:val('nt_uid'),reference:val('nt_ref'),notice_type:val('nt_type'),sent_date:val('nt_date'),channel:val('nt_channel'),proof_reference:val('nt_proof'),body:val('nt_body')};if(!d.reference||!d.notice_type||!d.sent_date)throw Error('أدخل مرجع الملف ونوع الإخطار وتاريخه.');const r=await saveModule('tax_notices',d);$('noticeResult').innerHTML=r.local_demo?'<div class="warn">سُجل الإخطار محليًا للتجربة فقط، ولا يعد إخطارًا قانونيًا نافذًا.</div>':'<div class="good">تم حفظ سجل الإخطار على الخادم؛ إثبات الإرسال القانوني يتطلب تكامل القناة المعتمدة.</div>';loadModuleTable('tax_notices','noticesTable',[['id','المعرف'],['reference','الملف / الطلب'],['notice_type','نوع الإخطار'],['sent_date','التاريخ'],['channel','القناة']]);showToast('تم حفظ سجل الإخطار')}catch(e){$('noticeResult').textContent=e.message;showToast(e.message,'warn')}}
+
+async function analyzeAppealAI(){
+  try{
+    const code=val('ap_ai_code'),uid=val('ap_ai_uid');
+    try{
+      const d=await api('ai/appeal-review',{method:'POST',body:JSON.stringify({appeal_code:code,unified_property_id:uid})});
+      $('appealAIResult').innerHTML='<pre>'+esc(JSON.stringify(d,null,2))+'</pre>';
+    }catch(_){
+      const appeals=await getRows('appeals');
+      const target=appeals.find(a=>code&&(String(a.appeal_code)===code||String(a.id)===code||String(a.id).startsWith(code)));
+      const missing=!target?['لم يُعثر على سجل طعن مطابق لرقم الاعتراض المدخل في السجلات المتاحة.']:['tax_file_no','property_ref','appeal_type','received_date','reason'].filter(f=>!target[f]).map(f=>'نقص الحقل: '+f);
+      $('appealAIResult').innerHTML='<pre>'+esc(JSON.stringify({appeal_code:code||null,unified_property_id:uid||null,found_record:Boolean(target),completeness_findings:missing.length?missing:['البيانات الأساسية للاعتراض مسجلة؛ يلزم التحقق البشري من المستندات المؤيدة.'],disclaimer:'مساعد استرشادي لفحص اكتمال الملف؛ لا يصدر قرارًا ولا يحدد أحقية الطعن.'},null,2))+'</pre>';
+    }
+  }catch(e){$('appealAIResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>'}
+}
+
+async function runServiceAI(){
+  try{
+    const service=val('ai_service'),uid=val('ai_uid'),question=val('ai_service_question');
+    try{
+      const d=await api('ai/service-assist',{method:'POST',body:JSON.stringify({service,unified_property_id:uid,question})});
+      $('serviceAIResult').innerHTML='<pre>'+esc(JSON.stringify(d,null,2))+'</pre>';
+    }catch(_){
+      const rows=await getRows('tax_inventory');
+      const matched=uid?rows.filter(r=>String(r.unified_property_id||'')===uid):rows;
+      $('serviceAIResult').innerHTML='<pre>'+esc(JSON.stringify({service,unified_property_id:uid||null,question,matched_records_count:matched.length,summary_note:`تم فحص ${matched.length} سجلًا محليًا مرتبطًا بالخدمة (${service}).`,disclaimer:'لا يتخذ المساعد قرارات ضريبية أو قانونية؛ يقتصر دوره على التلخيص وكشف النواقص.'},null,2))+'</pre>';
+    }
+  }catch(e){$('serviceAIResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>'}
+}
+
+async function runSatelliteMonitoring(){
+  try{
+    const d={area_name:val('sat_area_name'),period_before:val('sat_period_old'),period_after:val('sat_period_new'),provider:val('sat_provider'),area_of_interest:val('sat_aoi'),task:val('sat_task')};
+    if(!d.area_name||!d.period_before||!d.period_after||!d.area_of_interest)throw Error('أدخل المنطقة والفترتين ومرجع حدود النطاق المكاني.');
+    try{
+      const r=await api('satellite-monitoring/jobs',{method:'POST',body:JSON.stringify({data:d})});
+      $('satMonitorResult').innerHTML='<pre>'+esc(JSON.stringify(r,null,2))+'</pre>';
+    }catch(_){
+      const saved=await save('changes',{area:d.area_name,type:d.task,date:d.period_after,source:d.provider,notes:`مهمة رصد من ${d.period_before} إلى ${d.period_after} — نطاق: ${d.area_of_interest}`});
+      $('satMonitorResult').innerHTML='<pre>'+esc(JSON.stringify({job_id:saved.id,status:'queued_locally_for_review',task:d.task,provider:d.provider,disclaimer:'نتائج الرصد الفضائي مؤشرات للمراجعة الميدانية والجهة المختصة وليست إثبات مخالفة بذاتها.'},null,2))+'</pre>';
+    }
+    showToast('تم إرسال مهمة الرصد المكاني');
+  }catch(e){$('satMonitorResult').innerHTML='<div class="warn">'+esc(e.message)+'</div>';showToast(e.message,'warn')}
+}
+
+async function exportFile(kind){
+  try{
+    let city=val('e_city'),area=val('e_area');
+    let params=new URLSearchParams();
+    if(city)params.set('city',city);
+    if(area)params.set('area',area);
+    try{
+      const r=await fetch(API+'export/'+kind+'?'+params.toString(),{headers:authHeaders()});
+      if(!r.ok)throw Error(await r.text());
+      const blob=await r.blob();
+      const a=document.createElement('a');
+      a.href=URL.createObjectURL(blob);
+      a.download=kind==='docx'?'valmap_report.docx':'valmap_export.json';
+      a.click();
+      URL.revokeObjectURL(a.href);
+      showToast('تم تصدير الملف بنجاح');
+    }catch(_){
+      const tables=['properties','market','services','risks','changes','urban','needs','projects','service_requests','complaints','incident_alerts','tax_inventory','property_links','field_committees','tax_assessments','tax_accounts','tax_declarations','exemption_requests','payment_references','tax_notices','appeals','audit_flags'];
+      const entries=await Promise.all(tables.map(async t=>[t,(await getRows(t)).filter(x=>matchLoc(x,city,area))]));
+      const payload={exported_at:new Date().toISOString(),filters:{city,area},data:Object.fromEntries(entries)};
+      const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});
+      const a=document.createElement('a');
+      a.href=URL.createObjectURL(blob);
+      a.download='valmap_local_export.json';
+      a.click();
+      URL.revokeObjectURL(a.href);
+      showToast(kind==='docx'?'تم تصدير JSON محليًا لعدم توفر مسار DOCX على الخادم':'تم تصدير JSON محليًا','warn');
+    }
+  }catch(e){showToast('تعذر التصدير: '+e.message,'err')}
+}
+
+initVALMAPAuth();
+refreshPage('dashboard');
+</script></body></html>
+"""
+
+
+# ==============================================================================
+# 4. مسارات الخادم (FastAPI Routes)
+# ==============================================================================
+@app.get("/", response_class=HTMLResponse)
+def serve_frontend():
+    return HTMLResponse(content=HTML_CONTENT)
+
+
+@app.get("/api/config")
+def get_config():
+    return {
+        "auth_required": False,
+        "ai_configured": bool(os.getenv("OPENAI_API_KEY")),
+        "mode": "all_in_one",
+    }
+
+
+@app.post("/api/valuate")
+def valuate_property(req: ValuateRequest):
+    d = req.data
+    sqm = float(d.get("area_sqm") or 0)
+    base_rate = float(d.get("base_price_per_sqm") or 0)
+    comps = [float(x) for x in req.comparable_prices if x and float(x) > 0]
+    comp_median = statistics.median(comps) if comps else None
+
+    market_rows = fetch_table_rows("market", str(d.get("city") or ""), str(d.get("area") or ""))
+    verified_sales = [
+        float(x["price_per_sqm"])
+        for x in market_rows
+        if norm_text(x.get("property_type")) == norm_text(d.get("property_type"))
+        and x.get("price_kind") == "بيع فعلي موثق"
+        and float(x.get("price_per_sqm") or 0) > 0
+    ]
+    verified_median = statistics.median(verified_sales) if verified_sales else None
+
+    if base_rate > 0:
+        meter_rate = base_rate
+        rate_source = "سعر المتر المرجعي المدخل مباشرة"
+    elif comp_median is not None:
+        meter_rate = comp_median
+        rate_source = "وسيط أسعار المقارنات المدخلة"
+    elif verified_median is not None:
+        meter_rate = verified_median
+        rate_source = "وسيط صفقات البيع الفعلي الموثق بالمنطقة"
+    else:
+        meter_rate = 0.0
+        rate_source = "غير محدد"
+
+    loc = float(d.get("location_factor") or 1.0) if req.use_location else 1.0
+    inf = float(d.get("infrastructure_factor") or 1.0) if req.use_infrastructure else 1.0
+    grw = float(d.get("urban_growth_factor") or 1.0) if req.use_urban_growth else 1.0
+    combined = round(loc * inf * grw, 4)
+
+    estimated = round(sqm * meter_rate * combined)
+    check_fields = [
+        d.get("name"),
+        d.get("city"),
+        d.get("area"),
+        d.get("property_type"),
+        sqm if sqm > 0 else None,
+        meter_rate if meter_rate > 0 else None,
+        d.get("latitude"),
+        d.get("longitude"),
+        d.get("source"),
+        d.get("source_date"),
+    ]
+    completeness = round((sum(1 for x in check_fields if x not in (None, "")) / len(check_fields)) * 100)
+
+    return {
+        "estimated_value": estimated,
+        "valuation_range": {
+            "minimum": round(estimated * 0.9),
+            "maximum": round(estimated * 1.1),
+        },
+        "input_completeness_score": completeness,
+        "calculation_method": "fastapi_server_formula",
+        "meter_rate_source": rate_source,
+        "applied_meter_rate": meter_rate,
+        "comparable_median_per_sqm": comp_median,
+        "verified_area_sales_count": len(verified_sales),
+        "combined_factor": combined,
+        "factors": {"location": loc, "infrastructure": inf, "urban_growth": grw},
+    }
+
+
+@app.get("/api/area-profile")
+def area_profile(city: str = "", area: str = ""):
+    names = ["properties", "market", "services", "risks", "changes", "urban", "needs", "projects"]
+    summary = {n: len(fetch_table_rows(n, city, area)) for n in names}
+    return {
+        "city": city,
+        "area": area,
+        "summary": summary,
+        "disclaimer": "تعكس هذه البيانات السجلات المدخلة في قاعدة بيانات VALMAP فقط.",
+    }
+
+
+@app.get("/api/development-analysis")
+def development_analysis(city: str = "", area: str = ""):
+    n_rows = fetch_table_rows("needs", city, area)
+    p_rows = fetch_table_rows("projects", city, area)
+    s_rows = fetch_table_rows("services", city, area)
+    r_rows = fetch_table_rows("risks", city, area)
+
+    prio_map = {"عاجلة": 90, "مرتفعة": 70, "متوسطة": 45, "منخفضة": 25}
+    ranked = []
+    for n in n_rows:
+        p_label = n.get("priority") or "متوسطة"
+        base = prio_map.get(p_label, 45)
+        n_type = norm_text(n.get("need_type"))
+        n_id = str(n.get("id") or "").strip()
+        matched = [
+            p
+            for p in p_rows
+            if (n_id and str(p.get("need_id") or "").strip() == n_id)
+            or (n_type and (n_type in norm_text(p.get("need_type")) or n_type in norm_text(p.get("name"))))
+        ]
+        active = [p for p in matched if p.get("status") not in ("مكتمل", "متوقف")]
+        uncovered = len(active) == 0
+        score = min(100, base + (15 if uncovered else 0) + min(10, len(r_rows) * 3))
+        ranked.append(
+            {
+                "need_id": n.get("id"),
+                "need_type": n.get("need_type") or "احتياج غير محدد",
+                "priority_label": "أولوية قصوى / مراجعة عاجلة" if score >= 80 else ("أولوية متابعة" if score >= 55 else "أولوية استرشادية"),
+                "priority_recorded": p_label,
+                "beneficiaries": n.get("beneficiaries"),
+                "score": score,
+                "matched_projects": matched,
+                "uncovered_or_unverified": uncovered,
+                "score_breakdown": [
+                    {"criterion": "الأولوية المسجلة", "value": p_label, "weight": 0.65},
+                    {"criterion": "غياب مشروع نشط مطابق", "value": "نعم" if uncovered else "لا", "weight": 0.20},
+                    {"criterion": "المخاطر المسجلة في النطاق", "value": len(r_rows), "weight": 0.15},
+                ],
             }
-        };
+        )
+    ranked.sort(key=lambda x: x["score"], reverse=True)
+    for idx, item in enumerate(ranked, start=1):
+        item["rank"] = idx
 
-        const App = {
-            applyMedia: () => {
-                const input = document.getElementById("ytUrl").value.trim();
-                const frame = document.getElementById("shortsFrame");
-                const local = document.getElementById("localVideo");
-                  
-                UI.openAd();
+    return {
+        "city": city,
+        "area": area,
+        "needs_count": len(n_rows),
+        "projects_count": len(p_rows),
+        "services_count": len(s_rows),
+        "risks_count": len(r_rows),
+        "ranked_needs": ranked,
+        "area_indicators": {
+            "weak_or_stopped_services": sum(1 for s in s_rows if s.get("status") in ("ضعيفة", "متوقفة")),
+            "critical_or_high_risks": sum(1 for r in r_rows if r.get("level") in ("حرج", "مرتفع")),
+        },
+        "limitations": [
+            "الترتيب استرشادي يعتمد على السجلات المدخلة ولا يُعد اعتمادًا للموازنة أو المشروعات.",
+            "غياب مشروع مسجل لا يعني بالضرورة عدم وجود خطة خارج المنظومة.",
+        ],
+    }
 
-                if (input.includes('youtube.com') || input.includes('youtu.be') || input.length === 11) {
-                    let vID = "";
-                    if (input.includes('shorts/')) vID = input.split('shorts/')[1].split('?')[0];
-                    else if (input.includes('v=')) vID = input.split('v=')[1].split('&')[0];
-                    else if (input.includes('youtu.be/')) vID = input.split('youtu.be/')[1].split('?')[0];
-                    else vID = input;
 
-                    local.style.display = "none";
-                    local.pause();
-                    frame.style.display = "block";
-                    frame.src = `https://www.youtube-nocookie.com/embed/${vID}?autoplay=1&loop=1&playlist=${vID}&rel=0&controls=1`;
-                } 
-                else if (input.length > 0) {
-                    frame.style.display = "none";
-                    frame.src = "";
-                    local.style.display = "block";
-                    local.src = input; 
-                    local.play();
-                }
+@app.post("/api/problem-solver")
+def problem_solver(req: ProblemSolverRequest):
+    svcs = fetch_table_rows("services", req.city, req.area)
+    risks = fetch_table_rows("risks", req.city, req.area)
+    changes = fetch_table_rows("changes", req.city, req.area)
+    needs = fetch_table_rows("needs", req.city, req.area)
+    props = fetch_table_rows("properties", req.city, req.area)
+    market = fetch_table_rows("market", req.city, req.area)
 
-                UI.hideAll();
-                App.visual("🎬");
-            },
-            visual: (emoji) => {
-                const z = document.getElementById("eZone");
-                z.innerText = emoji; 
-                z.style.fontSize = emoji.length > 5 ? "40px" : "150px";
-                z.classList.remove("pop"); 
-                void z.offsetWidth; 
-                z.classList.add("pop");
-                Sound.play(emoji);
-            },
-            triggerMagic: () => {
-                UI.openAd();
-                const items = ["🧚🏼‍♂️","🤍","💛","✨","💎","⭐","🌈","🔥","⚡","☄️","🌟"];
-                const count = document.getElementById('emojiCount').value;
-                const res = Array.from({length: count}, () => items[Math.floor(Math.random()*items.length)]).join('');
-                UI.hideAll();
-                App.visual(res);
-            },
-            triggerPhrase: () => {
-                const txt = document.getElementById("sPhr").value;
-                if(txt) { UI.hideAll(); App.visual(txt); }
-            },
-            checkAdmin: () => {
-                if(document.getElementById("adminPass").value === _0xP) {
-                    alert("تم الدخول"); UI.hideAll();
-                } else { alert("خطأ!"); }
-            }
-        };
+    urgent_keywords = ("شروخ", "ماس", "حريق", "انهيار", "تسرب خطير")
+    is_urgent = req.severity == "عاجلة" or any(k in req.issue_description for k in urgent_keywords)
 
-        const UI = {
-            openAd: () => { window.open(ADSTERRA_LINK, '_blank'); },
-            toggle: (id) => {
-                const t = document.getElementById(id);
-                const isV = t.style.display === "flex";
-                UI.hideAll();
-                t.style.display = isV ? "none" : "flex";
-            },
-            hideAll: () => { document.querySelectorAll('.glass').forEach(p => p.style.display = "none"); },
-            theme: (m) => { 
-                document.body.classList.toggle('light-theme', m === 'light');
-                UI.hideAll();
-            },
-            filter: (f) => {
-                document.getElementById('videoContainer').style.filter = f;
-                UI.hideAll();
-            }
-        };
+    evidence = []
+    if props:
+        evidence.append({"source": "العقارات", "detail": f"يوجد {len(props)} سجل عقاري في النطاق."})
+    if market:
+        evidence.append({"source": "السوق العقاري", "detail": f"يوجد {len(market)} سجل سعر في النطاق."})
+    if svcs:
+        evidence.append({"source": "البنية التحتية والخدمات", "detail": f"يوجد {len(svcs)} مرفق مسجل في النطاق."})
+    if risks:
+        evidence.append({"source": "المخاطر البيئية", "detail": f"يوجد {len(risks)} خطر مسجل في النطاق."})
+    if changes:
+        evidence.append({"source": "التغيرات العمرانية", "detail": f"يوجد {len(changes)} تغير مرصود في النطاق."})
+    if needs:
+        evidence.append({"source": "احتياجات التنمية", "detail": f"يوجد {len(needs)} احتياج تنموي مسجل في النطاق."})
 
-        const emojis = ["💜","💌","💣","🫀","💎","😍","😂","🤣","😻","🔥","✨","⭐","🙈","🙊","🙉","❤️","💖","🌈"];
-        const grid = document.getElementById("emojiGrid");
-        emojis.forEach(e => {
-            let btn = document.createElement("div");
-            btn.className = "emoji-btn";
-            btn.innerText = e;
-            btn.onclick = () => { UI.hideAll(); App.visual(e); };
-            grid.appendChild(btn);
-        });
+    return {
+        "assessment": {
+            "urgency": "عاجلة" if is_urgent else req.severity,
+            "recommended_specialist": "مهندس إنشائي / لجنة معاينة فنية" if "إنشائ" in req.issue_category else "مختص فني / جهة الاختصاص",
+            "note": f"تحليل خادم VALMAP لبلاغ ({req.issue_category}) في {req.city} - {req.area}.",
+        },
+        "recommendations": [
+            "توثيق الحالة بالمستندات والصور التاريخية ومصدر كل معلومة.",
+            "إجراء معاينة ميدانية للتحقق الفعلي قبل اتخاذ أي إجراء أو تقدير.",
+        ],
+        "integrated_evidence": evidence,
+        "evidence_note": "تم التجميع مباشرة من قاعدة بيانات الخادم.",
+        "next_steps": ["مراجعة السجلات المرتبطة بالعقار أو المنطقة", "تحديد جهة الاختصاص أو المعاينة"],
+        "limitations": ["النتائج استرشادية ولا تغني عن الفحص الهندسي أو القانوني المعتمد."],
+    }
 
-        document.body.addEventListener('click', () => {
-            if(!firstClick) {
-                UI.openAd();
-                firstClick = true;
-            }
-        });
 
-        document.getElementById('sT').onclick = () => {
-            _sec++; if(_sec >= 5) { UI.toggle('pAdmin'); _sec = 0; }
-            setTimeout(() => _sec = 0, 2000);
-        };
+@app.get("/api/spatial-analysis")
+def spatial_analysis(
+    latitude: float,
+    longitude: float,
+    city: str = "",
+    area: str = "",
+    radius_m: float = 3000,
+):
+    svcs = fetch_table_rows("services", city, area)
+    nearest = []
+    without_coords = 0
+    for s in svcs:
+        if valid_coords(s.get("latitude"), s.get("longitude")):
+            dist_m = haversine_km(latitude, longitude, float(s["latitude"]), float(s["longitude"])) * 1000.0
+            if dist_m <= radius_m:
+                nearest.append(
+                    {
+                        "name": s.get("name"),
+                        "type": s.get("type"),
+                        "status": s.get("status"),
+                        "distance_m": round(dist_m, 1),
+                        "source": s.get("source"),
+                    }
+                )
+        else:
+            without_coords += 1
+    nearest.sort(key=lambda x: x["distance_m"])
+    return {
+        "services_with_coordinates": len(nearest),
+        "services_without_coordinates": without_coords,
+        "nearest_services": nearest,
+        "limitations": ["المسافة محسوبة بخط مستقيم (Haversine) وليست مسار الطريق الفعلي."],
+    }
 
-        window.onload = () => {
-            const local = document.getElementById("localVideo");
-            local.src = "v3.mp4"; 
-            local.style.display = "block";
-            local.play().catch(e => console.log("Auto-play blocked"));
-        };
-    </script>
-</body>
-</html>
+
+@app.get("/api/data-quality")
+def data_quality(city: str = "", area: str = ""):
+    names = ["properties", "market", "services", "risks", "changes", "urban", "needs", "projects", "service_requests", "complaints"]
+    tables = {}
+    total = 0
+    for n in names:
+        rows = fetch_table_rows(n, city, area)
+        total += len(rows)
+        coords = sum(1 for x in rows if valid_coords(x.get("latitude"), x.get("longitude")))
+        src = sum(1 for x in rows if x.get("source") or x.get("source_type"))
+        dt = sum(1 for x in rows if x.get("date") or x.get("source_date") or x.get("created_at"))
+        issues = []
+        if rows and coords == 0:
+            issues.append("لا توجد إحداثيات")
+        if rows and src < len(rows):
+            issues.append("بعض السجلات بلا مصدر")
+        if rows and dt < len(rows):
+            issues.append("بعض السجلات بلا تاريخ")
+        tables[n] = {
+            "records": len(rows),
+            "coordinate_coverage_pct": round((coords / len(rows)) * 100, 1) if rows else 0,
+            "source_coverage_pct": round((src / len(rows)) * 100, 1) if rows else 0,
+            "date_coverage_pct": round((dt / len(rows)) * 100, 1) if rows else 0,
+            "issues": issues,
+        }
+    return {
+        "total_records": total,
+        "tables": tables,
+        "recommendations": [
+            "استكمال الإحداثيات الجغرافية والتحقق منها.",
+            "تسجيل مصدر كل معلومة وتاريخها والجهة المصدرة.",
+            "مراجعة السجلات المتعارضة أو الناقصة قبل استخدامها في التقييم.",
+        ],
+    }
+
+
+@app.post("/api/market-model")
+def market_model(req: MarketModelRequest):
+    rows = [
+        x
+        for x in fetch_table_rows("market", req.city or "", req.area or "")
+        if float(x.get("price_per_sqm") or 0) > 0
+    ]
+    if len(rows) < 20:
+        return {
+            "status": "insufficient_data",
+            "records_found": len(rows),
+            "minimum_required": 20,
+            "message": f"عدد سجلات المقارنة الصالحة ({len(rows)}) أقل من الحد الأدنى المطلوب لتجربة النموذج (20 سجلًا).",
+        }
+    rates = [float(x["price_per_sqm"]) for x in rows]
+    return {
+        "status": "ready",
+        "records_used": len(rows),
+        "median_price_per_sqm": statistics.median(rates),
+        "mean_price_per_sqm": round(statistics.mean(rates), 2),
+        "min_price_per_sqm": min(rates),
+        "max_price_per_sqm": max(rates),
+    }
+
+
+@app.post("/api/tax-engine/preview")
+def preview_tax_engine(req: RecordEnvelope):
+    d = req.data
+    gross = float(d.get("annual_gross_rent") or 0)
+    m_val = float(d.get("maintenance_value") or 0)
+    m_mode = d.get("maintenance_mode") or "percent"
+    maint = gross * (m_val / 100.0) if m_mode == "percent" else m_val
+    net_rent = max(0.0, gross - maint)
+    ex_limit = float(d.get("exemption_limit") or 0)
+    taxable_base = max(0.0, net_rent - ex_limit)
+    rate = float(d.get("tax_rate") or 0)
+    preview_tax = round(taxable_base * (rate / 100.0), 2)
+    return {
+        "mode": "server_rule_preview_only",
+        "rule_reference": d.get("rule_reference"),
+        "effective_from": d.get("effective_from"),
+        "annual_gross_rent": gross,
+        "maintenance_deducted": round(maint, 2),
+        "net_rental_value": round(net_rent, 2),
+        "exemption_limit": ex_limit,
+        "taxable_base": round(taxable_base, 2),
+        "tax_rate_percent": rate,
+        "preview_tax_amount": preview_tax,
+        "disclaimer": "معاينة حسابية من الخادم وفق القيم المدخلة فقط؛ لا تُعد ربطًا نهائيًا.",
+    }
+
+
+@app.post("/api/uploads")
+async def upload_file(file: UploadFile = File(...)):
+    file_id = f"FILE-{uuid.uuid4().hex[:10].upper()}"
+    safe_name = os.path.basename(file.filename or "attachment.bin")
+    dest = os.path.join(UPLOAD_DIR, f"{file_id}_{safe_name}")
+    content = await file.read()
+    with open(dest, "wb") as f:
+        f.write(content)
+    return {"file_id": file_id, "filename": safe_name, "size": len(content), "status": "uploaded"}
+
+
+@app.post("/api/image-quality")
+async def image_quality(file: UploadFile = File(...)):
+    content = await file.read()
+    return {
+        "filename": file.filename,
+        "size_kb": round(len(content) / 1024, 1),
+        "status": "received_on_server",
+        "disclaimer": "فحص أولي لحجم الملف على الخادم؛ لا يشخّص الشروخ أو السلامة الإنشائية.",
+    }
+
+
+@app.post("/api/satellite-change")
+async def satellite_change(
+    before: UploadFile = File(...),
+    after: UploadFile = File(...),
+    threshold: float = 0.12,
+):
+    return {
+        "status": "received_geotiff_pair",
+        "before_file": before.filename,
+        "after_file": after.filename,
+        "threshold": threshold,
+        "note": "تم استلام الملفين على الخادم. يتطلب التحليل الطيفي الفعلي تثبيت rasterio وتطابق الإحداثيات.",
+    }
+
+
+@app.post("/api/satellite-monitoring/jobs")
+def satellite_monitoring_job(req: RecordEnvelope):
+    saved = insert_table_row(
+        "changes",
+        {
+            "area": req.data.get("area_name"),
+            "type": req.data.get("task"),
+            "date": req.data.get("period_after"),
+            "source": req.data.get("provider"),
+            "notes": f"مهمة رصد من {req.data.get('period_before')} إلى {req.data.get('period_after')} — نطاق: {req.data.get('area_of_interest')}",
+        },
+    )
+    return {
+        "job_id": saved["id"],
+        "status": "queued_on_server",
+        "disclaimer": "نتائج الرصد الفضائي مؤشرات للمراجعة الميدانية والجهة المختصة.",
+    }
+
+
+@app.get("/api/assistant")
+def assistant(q: str = "", city: str = "", area: str = ""):
+    prof = area_profile(city, area)["summary"]
+    answer = (
+        f"ملخص قاعدة بيانات VALMAP ({city or 'كل المحافظات'} / {area or 'كل المناطق'}):\n"
+        f"- العقارات: {prof['properties']} | الخدمات: {prof['services']} | المخاطر: {prof['risks']}\n"
+        f"- التغيرات العمرانية: {prof['changes']} | الاحتياجات: {prof['needs']} | المشروعات: {prof['projects']}\n"
+        f"سؤالك: {q or 'لم يُحدد سؤال'}"
+    )
+    return {"answer": answer}
+
+
+@app.post("/api/ai-advice")
+def ai_advice(req: AIAdviceRequest):
+    prof = area_profile(req.city or "", req.area or "")["summary"]
+    return {
+        "message": "تم استرجاع ملخص السجلات الفعلية من قاعدة بيانات VALMAP.",
+        "answer": json.dumps({"question": req.question, "city": req.city, "area": req.area, "records_summary": prof}, ensure_ascii=False, indent=2),
+    }
+
+
+@app.post("/api/ai/appeal-review")
+def ai_appeal_review(req: AppealReviewRequest):
+    appeals = fetch_table_rows("appeals")
+    target = next(
+        (
+            a
+            for a in appeals
+            if req.appeal_code and (str(a.get("appeal_code")) == req.appeal_code or str(a.get("id")) == req.appeal_code)
+        ),
+        None,
+    )
+    missing = (
+        ["لم يُعثر على سجل طعن مطابق لرقم الاعتراض المدخل."]
+        if not target
+        else [f"نقص الحقل: {f}" for f in ("tax_file_no", "property_ref", "appeal_type", "received_date", "reason") if not target.get(f)]
+    )
+    return {
+        "appeal_code": req.appeal_code,
+        "found_record": bool(target),
+        "completeness_findings": missing or ["البيانات الأساسية للاعتراض مكتملة؛ يلزم الفحص البشري للمستندات."],
+        "disclaimer": "مساعد استرشادي لفحص اكتمال الملف؛ لا يصدر قرارًا.",
+    }
+
+
+@app.post("/api/ai/service-assist")
+def ai_service_assist(req: ServiceAssistRequest):
+    rows = fetch_table_rows("tax_inventory")
+    matched = [r for r in rows if not req.unified_property_id or r.get("unified_property_id") == req.unified_property_id]
+    return {
+        "service": req.service,
+        "unified_property_id": req.unified_property_id,
+        "matched_records_count": len(matched),
+        "summary_note": f"تم فحص {len(matched)} سجلًا مرتبطًا بالخدمة ({req.service}).",
+        "disclaimer": "لا يتخذ المساعد قرارات ضريبية أو قانونية.",
+    }
+
+
+@app.get("/api/export/{kind}")
+def export_data(kind: str, city: str = Query(""), area: str = Query("")):
+    exported = {t: fetch_table_rows(t, city, area) for t in sorted(ALLOWED_TABLES)}
+    if kind == "json":
+        payload = json.dumps(
+            {"exported_at": now_iso(), "filters": {"city": city, "area": area}, "data": exported},
+            ensure_ascii=False,
+            indent=2,
+        )
+        return StreamingResponse(
+            BytesIO(payload.encode("utf-8")),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="valmap_export.json"'},
+        )
+    if kind == "docx":
+        doc = Document()
+        doc.add_heading("تقرير منظومة VALMAP AI", level=1)
+        doc.add_paragraph(f"تاريخ التصدير: {now_iso()}")
+        doc.add_paragraph(f"النطاق: {city or 'كل المحافظات'} / {area or 'كل المناطق'}")
+        for table_name, rows in exported.items():
+            doc.add_heading(f"{table_name} ({len(rows)})", level=2)
+            if not rows:
+                doc.add_paragraph("لا توجد سجلات.")
+            else:
+                for r in rows[:25]:
+                    doc.add_paragraph(json.dumps(r, ensure_ascii=False))
+        buf = BytesIO()
+        doc.save(buf)
+        buf.seek(0)
+        return StreamingResponse(
+            buf,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={"Content-Disposition": 'attachment; filename="valmap_report.docx"'},
+        )
+    raise HTTPException(status_code=400, detail="صيغة التصدير غير مدعومة")
+
+
+@app.get("/api/{table_name}")
+def list_records(table_name: str, city: str = "", area: str = ""):
+    return fetch_table_rows(table_name, city, area)
+
+
+@app.post("/api/{table_name}")
+def create_record(table_name: str, body: RecordEnvelope):
+    return insert_table_row(table_name, body.data)
+
+
+@app.patch("/api/{table_name}/{record_id}")
+def update_record(table_name: str, record_id: str, body: RecordEnvelope):
+    if table_name not in ALLOWED_TABLES:
+        raise HTTPException(status_code=404, detail="جدول غير معروف")
+    with get_db() as conn:
+        cur = conn.execute(
+            "SELECT payload FROM records WHERE table_name = ? AND id = ?",
+            (table_name, record_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="السجل غير موجود")
+        existing = json.loads(row["payload"])
+        existing.update(body.data)
+        existing["updated_at"] = now_iso()
+        conn.execute(
+            "UPDATE records SET payload = ?, updated_at = ? WHERE table_name = ? AND id = ?",
+            (json.dumps(existing, ensure_ascii=False), existing["updated_at"], table_name, record_id),
+        )
+        return existing
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("valmap_all_in_one:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")), reload=True)
